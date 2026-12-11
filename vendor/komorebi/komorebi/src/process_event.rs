@@ -50,6 +50,14 @@ fn can_activate_inactive_workspace(
     !sliding_out && foreground_hwnd == Some(window_hwnd)
 }
 
+fn should_begin_native_switcher(
+    foreground: Option<isize>,
+    shell_surface: isize,
+    alt_down: bool,
+) -> bool {
+    alt_down && foreground == Some(shell_surface)
+}
+
 fn confirmed_switch_selection(
     foreground: Option<isize>,
     hwnd: isize,
@@ -58,9 +66,10 @@ fn confirmed_switch_selection(
     inactive_owner: bool,
     passive_transition: bool,
 ) -> bool {
-    !alt_down
-        && foreground == Some(hwnd)
-        && (native_switcher || (inactive_owner && !passive_transition))
+    // A click in the native switcher can commit before the user releases Alt.
+    // The switcher has yielded the real foreground in that case.
+    foreground == Some(hwnd)
+        && (native_switcher || (!alt_down && inactive_owner && !passive_transition))
 }
 
 fn reveal_current_scrolling_selection(
@@ -350,7 +359,12 @@ impl WindowManager {
             if switcher_surface {
                 // The Windows 11 switcher can emit only foreground events for its
                 // Explorer surfaces, without SYSTEM_SWITCHSTART or SYSTEM_SWITCHEND.
-                if alt_down {
+                // A delayed Explorer event must not reopen a completed selection.
+                if should_begin_native_switcher(
+                    WindowsApi::foreground_window().ok(),
+                    hwnd,
+                    alt_down,
+                ) {
                     self.cancel_workspace_pan()?;
                     self.switcher_active = true;
                 }
@@ -1534,6 +1548,7 @@ mod switcher_workspace_tests {
     use super::confirmed_switch_selection;
     use super::offscreen_scrolling_focus_event;
     use super::reveal_current_scrolling_selection;
+    use super::should_begin_native_switcher;
     use super::should_retry_scrolling_foreground;
     use crate::DefaultLayout;
     use crate::Layout;
@@ -1588,6 +1603,38 @@ mod switcher_workspace_tests {
             false,
             true,
             false
+        ));
+    }
+
+    #[test]
+    fn clicking_a_preview_commits_while_alt_is_still_held() {
+        let shell = 17;
+        let selected = 42;
+        assert!(should_begin_native_switcher(Some(shell), shell, true));
+        assert!(!confirmed_switch_selection(
+            Some(shell),
+            selected,
+            true,
+            true,
+            true,
+            false,
+        ));
+        assert!(confirmed_switch_selection(
+            Some(selected),
+            selected,
+            true,
+            true,
+            true,
+            false,
+        ));
+        assert!(!should_begin_native_switcher(Some(selected), shell, true));
+        assert!(!confirmed_switch_selection(
+            Some(selected),
+            selected,
+            true,
+            false,
+            true,
+            false,
         ));
     }
 

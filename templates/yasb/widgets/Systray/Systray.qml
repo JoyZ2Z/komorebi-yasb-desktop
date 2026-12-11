@@ -18,8 +18,6 @@ Item {
         // Button label; empty shows the chevron.
         property string labelCollapsed: "\ue70e"
         property string labelExpanded: "\ue70d"
-        // Button side relative to pinned icons: left or right (top or bottom on a vertical bar).
-        property string labelPosition: "left"
         property int iconSize: 20
         // Modifier used to pin or unpin an icon: ctrl, alt, or shift.
         property string pinModifier: "alt"
@@ -32,6 +30,12 @@ Item {
         property bool showNetwork: false
         // Process names without .exe, matched case-insensitively (for example, ["discord"]).
         property list<string> hideIcons: []
+        property list<string> moreProcesses: [
+            "PCManagerTray", "PixPin", "wallpaper32", "wallpaper64", "Ditto",
+            "ControlCenterTrayUI", "DisplayMagician", "thide", "PrivateScreenCast",
+            "QuickLook", "SRR", "tailscale-ipn", "Mouser"
+        ]
+        property list<string> moreIconGuids: ["6da68f06-00f1-4e6e-8158-7f1ffd4f9db9"]
         property bool tooltip: true
         // Use the Explorer hook instead of the legacy tray window; the first widget sets this for all bars.
         property bool useHook: false
@@ -80,7 +84,6 @@ Item {
 
     readonly property bool dark: theme.dark
     readonly property string edge: bar.edge
-    readonly property bool vertical: bar.vertical
 
     readonly property int pinKey: {
         switch (settings.pinModifier.toLowerCase()) {
@@ -93,7 +96,7 @@ Item {
         }
     }
     readonly property string mimeType: "application/x-yasb-systray-icon"
-    // While an icon is dragged, from the bar or the popup
+    // While an icon is dragged in the popup
     property bool dragging: false
 
     function clamp(value: real, low: real, high: real): real {
@@ -153,6 +156,7 @@ Item {
     }
 
     function openPopup() {
+        popup.moreExpanded = false
         placePopup()
         popup.open()
     }
@@ -166,35 +170,29 @@ Item {
     }
 
     // Return the drop index in repeater order, including the dragged icon. Icons run by row or column.
-    function dropIndex(repeater: Repeater, area: Item, x: real, y: real, inColumns: bool): int {
+    function dropIndex(repeater: Repeater, area: Item, x: real, y: real): int {
         for (let index = 0; index < repeater.count; ++index) {
             const icon = repeater.itemAt(index)
             if (!icon)
                 continue
             const point = icon.mapFromItem(area, x, y)
-            const along = inColumns ? point.y : point.x
-            const across = inColumns ? point.x : point.y
-            const length = inColumns ? icon.height : icon.width
-            const thickness = inColumns ? icon.width : icon.height
-
-            const beforeLine = across < 0
-            const onLine = across < thickness
-            if (beforeLine || (onLine && along < length / 2))
+            if (point.y < 0 || (point.y < icon.height && point.x < icon.width / 2))
                 return index
         }
         return repeater.count
     }
 
-    function dropIcon(drop: var, pinned: bool, repeater: Repeater, area: Item, inColumns: bool) {
+    function dropIcon(drop: var, repeater: Repeater, area: Item) {
         const iconId = parseInt(drop.getDataAsString(mimeType))
-        tray.moveIcon(iconId, pinned, dropIndex(repeater, area, drop.x, drop.y, inColumns))
+        const index = dropIndex(repeater, area, drop.x, drop.y)
+        const before = index < repeater.count ? repeater.itemAt(index) : null
+        tray.movePopupIcon(iconId, before ? before.iconId : -1)
         drop.accept(Qt.MoveAction)
-        // Moving to the other list destroys the dragged delegate before its Drag.onDragFinished runs
         dragging = false
     }
 
-    implicitWidth: layout.implicitWidth
-    implicitHeight: layout.implicitHeight
+    implicitWidth: toggle.implicitWidth
+    implicitHeight: toggle.implicitHeight
 
     Component.onDestruction: popup.hide()
 
@@ -212,6 +210,8 @@ Item {
         showVolume: systray.settings.showVolume
         showNetwork: systray.settings.showNetwork
         hideIcons: systray.settings.hideIcons
+        moreProcesses: systray.settings.moreProcesses
+        moreIconGuids: systray.settings.moreIconGuids
         useHook: systray.settings.useHook
 
         // Close the popup when the menu ends unless the popup has focus.
@@ -268,8 +268,6 @@ Item {
         property int padding: 4
         property real hoverRadius: 4
         property color hoverColor: systray.settings.hoveredColor
-        // Open the popup on drag start so it can receive the icon.
-        property bool opensPopup: false
         readonly property bool dragOver: {
             if (!dropArea || !dropArea.containsDrag)
                 return false
@@ -292,11 +290,7 @@ Item {
         Drag.imageSource: button.source
         Drag.imageSourceSize: Qt.size(systray.settings.iconSize, systray.settings.iconSize)
         Drag.hotSpot: Qt.point(systray.settings.iconSize / 2, systray.settings.iconSize / 2)
-        Drag.onDragStarted: {
-            systray.dragging = true
-            if (opensPopup && !popup.visible)
-                systray.openPopup()
-        }
+        Drag.onDragStarted: systray.dragging = true
         Drag.onDragFinished: systray.dragging = false
 
         Rectangle {
@@ -356,140 +350,71 @@ Item {
         }
     }
 
-    // Arrange the button and pinned icons along the bar; labelPosition controls their order.
     Item {
-        id: layout
+        id: toggle
 
-        readonly property Item first: systray.settings.labelPosition === "right" ? pinnedDrop : toggle
-        readonly property Item second: systray.settings.labelPosition === "right" ? toggle : pinnedDrop
+        readonly property string label: popup.visible ? systray.settings.labelExpanded : systray.settings.labelCollapsed
+        readonly property bool showsLabel: label !== ""
 
-        function xOf(item: Item): real {
-            if (systray.vertical)
-                return Math.round((width - item.width) / 2)
-            return item === second ? first.width : 0
+        anchors.centerIn: parent
+        width: implicitWidth
+        height: implicitHeight
+        implicitWidth: Math.max(systray.settings.iconSize, showsLabel ? labelText.implicitWidth : 0) + 8
+        implicitHeight: Math.max(systray.settings.iconSize, showsLabel ? labelText.implicitHeight : 0) + 8
+        Accessible.role: Accessible.Button
+        Accessible.name: popup.visible ? "Hide more icons" : "Show more icons"
+        Accessible.onPressAction: systray.togglePopup()
+
+        Rectangle {
+            anchors.fill: parent
+            radius: 4
+            color: toggleHover.hovered ? systray.settings.hoveredColor : "transparent"
         }
 
-        function yOf(item: Item): real {
-            if (systray.vertical)
-                return item === second ? first.height : 0
-            return Math.round((height - item.height) / 2)
+        Label {
+            id: labelText
+
+            anchors.centerIn: parent
+            visible: toggle.showsLabel
+            text: toggle.label
+            textFormat: Text.PlainText
+            color: systray.settings.textColor
+            font: systray.settings.font
         }
 
-        anchors.verticalCenter: systray.vertical ? undefined : parent.verticalCenter
-        anchors.horizontalCenter: systray.vertical ? parent.horizontalCenter : undefined
-        implicitWidth: systray.vertical ? Math.max(toggle.width, pinnedDrop.width) : toggle.width + pinnedDrop.width
-        implicitHeight: systray.vertical ? toggle.height + pinnedDrop.height : Math.max(toggle.height, pinnedDrop.height)
-
-        // Opens the popup with the unpinned icons
-        Item {
-            id: toggle
-
-            readonly property string label: popup.visible ? systray.settings.labelExpanded : systray.settings.labelCollapsed
-            readonly property bool showsLabel: label !== ""
-
-            x: layout.xOf(toggle)
-            y: layout.yOf(toggle)
-            width: implicitWidth
-            height: implicitHeight
-            implicitWidth: Math.max(systray.settings.iconSize, showsLabel ? labelText.implicitWidth : 0) + 8
-            implicitHeight: Math.max(systray.settings.iconSize, showsLabel ? labelText.implicitHeight : 0) + 8
-            Accessible.role: Accessible.Button
-            Accessible.name: popup.visible ? "Hide more icons" : "Show more icons"
-            Accessible.onPressAction: systray.togglePopup()
-
-            Rectangle {
-                anchors.fill: parent
-                radius: 4
-                color: toggleHover.hovered ? systray.settings.hoveredColor : "transparent"
+        Text {
+            anchors.centerIn: parent
+            visible: !toggle.showsLabel
+            text: systray.settings.chevronIcon
+            color: systray.settings.textColor
+            font.family: systray.settings.iconFont.family
+            font.weight: systray.settings.iconFont.weight
+            font.variableAxes: systray.settings.iconFont.variableAxes
+            font.pixelSize: systray.settings.iconSize
+            // Point away from the bar edge while closed, and toward it while open.
+            rotation: {
+                const away = { top: 0, bottom: 180, left: -90, right: 90 }[systray.edge]
+                return popup.visible ? away + 180 : away
             }
 
-            Label {
-                id: labelText
-
-                anchors.centerIn: parent
-                visible: toggle.showsLabel
-                text: toggle.label
-                textFormat: Text.PlainText
-                color: systray.settings.textColor
-                font: systray.settings.font
-            }
-
-            Text {
-                anchors.centerIn: parent
-                visible: !toggle.showsLabel
-                text: systray.settings.chevronIcon
-                color: systray.settings.textColor
-                font.family: systray.settings.iconFont.family
-                font.weight: systray.settings.iconFont.weight
-                font.variableAxes: systray.settings.iconFont.variableAxes
-                font.pixelSize: systray.settings.iconSize
-                // Point away from the bar edge while closed, and toward it while open.
-                rotation: {
-                    const away = { top: 0, bottom: 180, left: -90, right: 90 }[systray.edge]
-                    return popup.visible ? away + 180 : away
-                }
-
-                Behavior on rotation {
-                    NumberAnimation { duration: 150; easing.type: Easing.OutCubic }
-                }
-            }
-
-            HoverHandler {
-                id: toggleHover
-
-                cursorShape: Qt.PointingHandCursor
-            }
-
-            TapHandler {
-                acceptedButtons: Qt.LeftButton | Qt.RightButton
-                onTapped: (point, mouseButton) => {
-                    if (mouseButton === Qt.LeftButton)
-                        systray.togglePopup()
-                    else
-                        systray.openMenu(toggle.mapToGlobal(point.position))
-                }
+            Behavior on rotation {
+                NumberAnimation { duration: 150; easing.type: Easing.OutCubic }
             }
         }
 
-        // Pinned icons and their drop area.
-        DropArea {
-            id: pinnedDrop
+        HoverHandler {
+            id: toggleHover
 
-            readonly property bool empty: pinnedRepeater.count === 0
-            // Keep an empty drop target available during a drag.
-            readonly property int emptySize: systray.dragging ? systray.settings.iconSize + 8 : 0
+            cursorShape: Qt.PointingHandCursor
+        }
 
-            x: layout.xOf(pinnedDrop)
-            y: layout.yOf(pinnedDrop)
-            width: implicitWidth
-            height: implicitHeight
-            implicitWidth: empty ? emptySize : pinned.implicitWidth
-            implicitHeight: empty ? emptySize : pinned.implicitHeight
-            keys: [systray.mimeType]
-            onDropped: drop => systray.dropIcon(drop, true, pinnedRepeater, pinnedDrop, systray.vertical)
-
-            Rectangle {
-                anchors.fill: parent
-                radius: 4
-                visible: pinnedDrop.empty && systray.dragging
-                color: Qt.alpha(systray.settings.textColor, pinnedDrop.containsDrag ? 0.16 : 0.08)
-            }
-
-            Flow {
-                id: pinned
-
-                flow: systray.vertical ? Flow.TopToBottom : Flow.LeftToRight
-
-                Repeater {
-                    id: pinnedRepeater
-
-                    model: tray.pinnedIcons
-
-                    delegate: TrayButton {
-                        dropArea: pinnedDrop
-                        opensPopup: true
-                    }
-                }
+        TapHandler {
+            acceptedButtons: Qt.LeftButton | Qt.RightButton
+            onTapped: (point, mouseButton) => {
+                if (mouseButton === Qt.LeftButton)
+                    systray.togglePopup()
+                else
+                    systray.openMenu(toggle.mapToGlobal(point.position))
             }
         }
     }
@@ -564,25 +489,52 @@ Item {
         }
     }
 
+    component TrayGrid: DropArea {
+        id: trayGrid
+
+        required property var icons
+        readonly property int count: repeater.count
+
+        width: popup.gridWidth
+        height: Math.ceil(count / popup.columns) * popup.cell
+        keys: [systray.mimeType]
+        onDropped: drop => systray.dropIcon(drop, repeater, trayGrid)
+
+        Grid {
+            columns: popup.columns
+
+            Repeater {
+                id: repeater
+
+                model: trayGrid.icons
+                delegate: TrayButton {
+                    dropArea: trayGrid
+                    padding: popup.iconPadding
+                    hoverRadius: 9
+                    hoverColor: Qt.rgba(1, 1, 1, 0.14)
+                }
+            }
+        }
+    }
+
     BackdropPopup {
         id: popup
 
         property real reveal: 0
-        readonly property int iconCount: unpinnedRepeater.count
+        property bool moreExpanded: false
+        readonly property int iconCount: primary.count + more.count
         // The 2.0.9 Cosmic Bar tray uses 54px buttons with 20px icons inside.
         readonly property int iconPadding: 17
         readonly property int cell: systray.settings.iconSize + 2 * iconPadding
-        readonly property int columns: Math.max(1, Math.min(systray.settings.iconsPerRow, iconCount))
-        readonly property int rows: Math.max(1, Math.ceil(iconCount / columns))
-        // Wide enough for "No icons" while there are none
-        readonly property int gridWidth: iconCount > 0 ? columns * cell : 120
+        readonly property int columns: Math.max(1, Math.min(systray.settings.iconsPerRow, Math.max(primary.count, more.count)))
+        readonly property int gridWidth: Math.max(120, columns * cell)
         // The previous popup had a 1px border and 12px of inner padding.
         readonly property int inset: 13
 
         objectName: "menu"
         title: "Systray"
         width: gridWidth + 2 * inset
-        height: rows * cell + 2 * inset
+        height: (iconCount === 0 ? cell : primary.height + moreToggle.height + (moreExpanded ? more.height : 0)) + 2 * inset
         anchor: toggle
         font: systray.settings.popupFont
         theme: systray.theme
@@ -592,13 +544,14 @@ Item {
         enter: NumberAnimation { target: popup; property: "reveal"; to: 1; duration: systray.settings.popupOpenDuration; easing.type: Easing.OutCubic }
         exit: NumberAnimation { target: popup; property: "reveal"; to: 0; duration: systray.settings.popupCloseDuration; easing.type: Easing.InCubic }
         onVisibleChanged: {
-            if (!visible)
+            if (!visible) {
                 reveal = 0
+                moreExpanded = false
+            }
         }
 
         Rectangle {
             id: surface
-
             anchors.fill: parent
             radius: systray.settings.popupRadius
             color: systray.settings.popupColor
@@ -606,37 +559,75 @@ Item {
             border.color: systray.settings.popupBorderColor
             opacity: popup.reveal
 
-            DropArea {
-                id: unpinnedDrop
+            Text {
+                anchors.centerIn: parent
+                visible: popup.iconCount === 0
+                text: "No icons"
+                color: systray.settings.popupTertiaryTextColor
+                font: systray.settings.popupSmallFont
+            }
 
-                anchors.fill: parent
-                anchors.margins: popup.inset
-                keys: [systray.mimeType]
-                onDropped: drop => systray.dropIcon(drop, false, unpinnedRepeater, unpinnedDrop, false)
+            Column {
+                x: popup.inset
+                y: popup.inset
 
-                Text {
-                    anchors.centerIn: parent
-                    visible: popup.iconCount === 0
-                    text: systray.dragging ? "Drop here" : "No icons"
-                    color: systray.settings.popupTertiaryTextColor
-                    font: systray.settings.popupSmallFont
+                TrayGrid {
+                    id: primary
+
+                    icons: tray.popupIcons
                 }
 
-                Grid {
-                    columns: popup.columns
+                Item {
+                    id: moreToggle
 
-                    Repeater {
-                        id: unpinnedRepeater
+                    objectName: "trayMoreToggle"
+                    width: popup.gridWidth
+                    height: more.count > 0 ? 32 : 0
+                    visible: more.count > 0
+                    Accessible.role: Accessible.Button
+                    Accessible.name: popup.moreExpanded ? "收起更多托盘图标" : "展开更多托盘图标"
+                    Accessible.onPressAction: popup.moreExpanded = !popup.moreExpanded
 
-                        model: tray.unpinnedIcons
-
-                        delegate: TrayButton {
-                            dropArea: unpinnedDrop
-                            padding: popup.iconPadding
-                            hoverRadius: 9
-                            hoverColor: Qt.rgba(1, 1, 1, 0.14)
-                        }
+                    Rectangle {
+                        anchors.fill: parent
+                        radius: 6
+                        color: moreHover.hovered ? systray.settings.hoveredColor : "transparent"
                     }
+
+                    Label {
+                        anchors.left: parent.left
+                        anchors.leftMargin: 10
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: "更多"
+                        font: systray.settings.popupFont
+                        color: systray.settings.popupTextColor
+                    }
+
+                    Label {
+                        anchors.right: parent.right
+                        anchors.rightMargin: 10
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: popup.moreExpanded ? "\ue70e" : "\ue70d"
+                        font: systray.settings.font
+                        color: systray.settings.popupTextColor
+                    }
+
+                    HoverHandler {
+                        id: moreHover
+
+                        cursorShape: Qt.PointingHandCursor
+                    }
+
+                    TapHandler {
+                        onTapped: popup.moreExpanded = !popup.moreExpanded
+                    }
+                }
+
+                TrayGrid {
+                    id: more
+
+                    visible: popup.moreExpanded
+                    icons: tray.moreIcons
                 }
             }
         }

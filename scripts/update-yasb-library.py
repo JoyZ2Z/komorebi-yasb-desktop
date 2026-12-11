@@ -1,4 +1,4 @@
-"""Install the tracked viewport modules into the pinned YASB MSI payload."""
+"""Install the tracked desktop modules into the pinned YASB MSI payload."""
 
 import importlib.util
 import marshal
@@ -9,8 +9,11 @@ import sys
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
-MODULES = ("event_listener", "workspaces")
-PACKAGE = "core/services/komorebi"
+MODULES = {
+    "event_listener": "komorebi/event_listener",
+    "workspaces": "komorebi/workspaces",
+    "systray_model": "systray/model",
+}
 
 
 def patch_library(library: Path, patch_source: Path) -> None:
@@ -21,8 +24,8 @@ def patch_library(library: Path, patch_source: Path) -> None:
         with ZipFile(library) as original:
             entries = original.namelist()
             checksums = {entry.filename: entry.CRC for entry in original.infolist()}
-            for module in MODULES:
-                filename = f"{PACKAGE}/{module}.pyc"
+            for module, target in MODULES.items():
+                filename = f"core/services/{target}.pyc"
                 previous = original.read(filename)
                 if previous[:4] != importlib.util.MAGIC_NUMBER:
                     raise RuntimeError("The MSI payload has a different Python bytecode version.")

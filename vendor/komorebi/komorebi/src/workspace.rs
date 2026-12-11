@@ -112,6 +112,12 @@ pub struct Workspace {
     pub(crate) scrolling: Option<ScrollingSpace<String>>,
     #[serde(skip)]
     #[cfg_attr(feature = "schemars", schemars(skip))]
+    pub(crate) scrolling_width_targets: Vec<crate::scrolling::ScrollingWidthTarget>,
+    #[serde(skip)]
+    #[cfg_attr(feature = "schemars", schemars(skip))]
+    pub(crate) scrolling_min_widths: HashMap<isize, crate::scrolling::ScrollingMinWidth>,
+    #[serde(skip)]
+    #[cfg_attr(feature = "schemars", schemars(skip))]
     pub(crate) scrolling_minimized: crate::scrolling::ScrollingMinimized,
     #[serde(skip)]
     #[cfg_attr(feature = "schemars", schemars(skip))]
@@ -174,6 +180,8 @@ impl Default for Workspace {
             promotion_swap_container_idx: None,
             initial_window_placement_rules: None,
             scrolling: None,
+            scrolling_width_targets: Vec::new(),
+            scrolling_min_widths: HashMap::new(),
             scrolling_minimized: Default::default(),
             minimized_origins: HashMap::new(),
         }
@@ -714,6 +722,14 @@ impl Workspace {
         }
 
         let managed_maximized_window = self.maximized_window.is_some();
+        if !self.is_scrolling()
+            || !self.tile
+            || self.monocle_container.is_some()
+            || managed_maximized_window
+            || self.containers().is_empty()
+        {
+            self.scrolling_width_targets.clear();
+        }
 
         if self.tile {
             if let Some(container) = &mut self.monocle_container {
@@ -729,13 +745,22 @@ impl Workspace {
                 // windows that were not what they were told to be since the last layout, which
                 // is something that animations only show once they are done
                 let around_window = container_padding + border_offset + border_width;
+                let monitor_rects = if self.is_scrolling() {
+                    WindowsApi::monitor_rects()
+                } else {
+                    Vec::new()
+                };
                 // neighbours of a window that is dragged are not yet the size they are being
                 // made while it is followed: that is not what their columns are to be
                 if self.is_scrolling()
                     && crate::scrolling::animations_enabled()
                     && !crate::live_resize::is_stepping()
                 {
-                    self.adopt_actual_widths(around_window, adjusted_work_area.right);
+                    self.adopt_actual_widths(
+                        around_window,
+                        adjusted_work_area.right,
+                        &monitor_rects,
+                    );
                 }
 
                 let mut pass = 0;
@@ -754,7 +779,7 @@ impl Workspace {
                     let mut layouts = if self.is_scrolling() {
                         let others = crate::scrolling::other_monitors(
                             &self.globals.work_area,
-                            &WindowsApi::monitor_rects(),
+                            &monitor_rects,
                         );
 
                         self.layout_scrolling(&adjusted_work_area, container_padding)
@@ -875,6 +900,9 @@ impl Workspace {
                     }
 
                     self.latest_layout = layouts;
+                    if self.is_scrolling() && !crate::live_resize::is_pacing() {
+                        self.record_scrolling_width_targets(&hidden, &parked);
+                    }
 
                     // with animations off every window that changed width has been asked what it
                     // is by now, so a window that refused is known, and everything after it is
@@ -883,7 +911,12 @@ impl Workspace {
                     if pass == 0
                         && self.is_scrolling()
                         && !crate::scrolling::animations_enabled()
-                        && self.adopt_actual_widths(around_window, adjusted_work_area.right)
+                        && !crate::live_resize::is_pacing()
+                        && self.adopt_actual_widths(
+                            around_window,
+                            adjusted_work_area.right,
+                            &monitor_rects,
+                        )
                     {
                         pass += 1;
                         continue;
@@ -1185,7 +1218,11 @@ impl Workspace {
 
     pub(crate) fn remember_minimized_window(&mut self, hwnd: isize) {
         if self.contains_window(hwnd) {
-            let layer = if self.floating_windows().iter().any(|window| window.hwnd == hwnd) {
+            let layer = if self
+                .floating_windows()
+                .iter()
+                .any(|window| window.hwnd == hwnd)
+            {
                 WorkspaceLayer::Floating
             } else {
                 WorkspaceLayer::Tiling

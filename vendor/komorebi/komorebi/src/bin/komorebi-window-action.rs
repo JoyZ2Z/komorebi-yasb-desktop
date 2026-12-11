@@ -37,7 +37,7 @@ fn main() -> color_eyre::Result<()> {
 fn control(action: &str) -> color_eyre::Result<()> {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let mut cmd = if action == "start" {
-        let mut cmd = Command::new("schtasks.exe");
+        let mut cmd = Command::new(r"C:\Windows\System32\schtasks.exe");
         cmd.args(["/Run", "/TN", r"\Komorebi DWM"]);
         cmd
     } else {
@@ -47,9 +47,8 @@ fn control(action: &str) -> color_eyre::Result<()> {
             .and_then(std::path::Path::parent)
             .ok_or_else(|| color_eyre::eyre::eyre!("missing Komorebi launcher directory"))?
             .join("WorkspacePanTrial.ps1");
-        let pwsh = std::env::var_os("PORTABLE_DESKTOP_PWSH").unwrap_or_else(|| "pwsh.exe".into());
-        let mut cmd = Command::new(pwsh);
-        cmd.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
+        let mut cmd = Command::new(r"C:\Program Files\PowerShell\7\pwsh.exe");
+        cmd.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-File"])
             .arg(launcher)
             .args(["-Mode", "Stop"]);
         cmd

@@ -44,19 +44,38 @@ const STEP_INTERVAL: Duration = Duration::from_millis(16);
 /// Lays out what is laid out while it is alive at once, and not animated: the
 /// neighbours of a window that is dragged follow it as it goes, and are not to be
 /// seen catching up
-pub struct Snapping;
+pub struct Snapping {
+    previous_anchor: Option<(isize, i32)>,
+}
+
+thread_local! {
+    static RESIZE_PREVIEW_ANCHOR: std::cell::Cell<Option<(isize, i32)>> = const { std::cell::Cell::new(None) };
+}
+
+pub(crate) fn resize_preview_anchor() -> Option<(isize, i32)> {
+    RESIZE_PREVIEW_ANCHOR.get()
+}
 
 impl Snapping {
     #[must_use]
     pub fn new(paced: bool) -> Self {
         PACED.store(paced, Ordering::SeqCst);
         STEPPING.store(true, Ordering::SeqCst);
-        Self
+        Self {
+            previous_anchor: RESIZE_PREVIEW_ANCHOR.replace(None),
+        }
+    }
+
+    pub(crate) fn for_drag(hwnd: isize, left: i32) -> Self {
+        let snapping = Self::new(true);
+        RESIZE_PREVIEW_ANCHOR.set(Some((hwnd, left)));
+        snapping
     }
 }
 
 impl Drop for Snapping {
     fn drop(&mut self) {
+        RESIZE_PREVIEW_ANCHOR.set(self.previous_anchor);
         STEPPING.store(false, Ordering::SeqCst);
         PACED.store(false, Ordering::SeqCst);
     }
@@ -660,7 +679,7 @@ impl WindowManager {
 
         kept.stepped = true;
 
-        let _snapping = Snapping::new(true);
+        let _snapping = Snapping::for_drag(kept.hwnd, now.left);
         native_frame::with_frame(|| {
             self.focused_monitor_mut()
                 .ok_or_else(|| eyre::eyre!("there is no monitor"))

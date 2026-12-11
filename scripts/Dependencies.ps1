@@ -114,22 +114,23 @@ function Install-YasbRuntime {
         if (!$yasb) { throw 'The MSI did not contain yasb.exe.' }
         Get-ChildItem -LiteralPath $yasb.DirectoryName -Force -Exclude '*.msi' | Copy-Item -Destination $Destination -Recurse
         & $PythonExe "$PSScriptRoot/update-yasb-library.py" "$Destination/lib/library.zip" $patchDirectory
-        if ($LASTEXITCODE -ne 0) { throw 'Could not apply the Scrolling viewport patch to the frozen YASB app.' }
+        if ($LASTEXITCODE -ne 0) { throw 'Could not apply the desktop patches to the frozen YASB app.' }
     } else {
         $sha = '6c57d5f04035bdf2ca7da714ce5ff43fac276882'
         Get-VerifiedDownload "https://codeload.github.com/amnweb/yasb/zip/$sha" "$Cache/yasb-src.zip" 'BC8CDAEBFE00C8C8D66593124BF3E3B61BB21B7C6A7D1B78B8E367CD9CA6B8DF'
         Expand-Archive -LiteralPath "$Cache/yasb-src.zip" -DestinationPath "$Cache/yasb-src" -Force
         $source = Join-Path $Cache "yasb-src/yasb-$sha"
-        $originalModules = [ordered]@{
-            'event_listener.py' = '236DC812D44DA1B9B6E48A630820AB23BAB1DD1038D4597486DE7F9A0D89ED24'
-            'workspaces.py' = 'A2064C2E006B91B99A14DBF7285071E1B2C26251981090EEF8952D7948718A1D'
-        }
-        foreach ($module in $originalModules.Keys) {
-            $destinationModule = Join-Path $source "src/core/services/komorebi/$module"
-            if ((Get-FileHash -LiteralPath $destinationModule).Hash -ne $originalModules[$module]) {
-                throw "Unexpected upstream YASB module $module."
+        $modules = @(
+            @{ Source='event_listener.py'; Target='komorebi/event_listener.py'; Hash='236DC812D44DA1B9B6E48A630820AB23BAB1DD1038D4597486DE7F9A0D89ED24' },
+            @{ Source='workspaces.py'; Target='komorebi/workspaces.py'; Hash='A2064C2E006B91B99A14DBF7285071E1B2C26251981090EEF8952D7948718A1D' },
+            @{ Source='systray_model.py'; Target='systray/model.py'; Hash='3B8B78B9F1CC0D74B0638CF02372F6DF6F59254A8D664B0D88D66AE2E6E70780' }
+        )
+        foreach ($module in $modules) {
+            $destinationModule = Join-Path $source "src/core/services/$($module.Target)"
+            if ((Get-FileHash -LiteralPath $destinationModule).Hash -ne $module.Hash) {
+                throw "Unexpected upstream YASB module $($module.Target)."
             }
-            Copy-Item -LiteralPath "$patchDirectory/$module" -Destination $destinationModule -Force
+            Copy-Item -LiteralPath "$patchDirectory/$($module.Source)" -Destination $destinationModule -Force
         }
         & $PythonExe -m venv "$Cache/yasb-venv"
         if ($LASTEXITCODE -ne 0) { throw 'Could not create the YASB build environment.' }

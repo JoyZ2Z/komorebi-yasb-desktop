@@ -1,6 +1,11 @@
 #Requires -Version 7.2
 [CmdletBinding()]
-param([ValidateSet('Start','Stop','Health')][string] $Mode = 'Start', [switch] $AtLogon)
+param(
+    [ValidateSet('Start','Stop','Health','ReloadHotkeys')][string] $Mode = 'Start',
+    [switch] $ManagedStartup,
+    [switch] $ManagedCleanup,
+    [string] $ManagedResult
+)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
 . "$root/scripts/Native.ps1"
@@ -11,6 +16,39 @@ $daemonPath = Join-Path $bin komorebi.exe
 $bridgePath = Join-Path $bin KomorebiTouchpadPan.exe
 $hotkeyPath = Join-Path $bin whkd.exe
 $cli = Join-Path $bin komorebic.exe
+$taskHostPath = Join-Path $bin KomorebiStartup.exe
+
+if ($Mode -eq 'Start' -and !$ManagedStartup) {
+    $task = Get-ScheduledTask -TaskPath '\' -TaskName 'Komorebi DWM' -ErrorAction SilentlyContinue
+    if ($task) {
+        if ($task.Actions.Count -ne 1 -or $task.Actions[0].Execute -ne $taskHostPath) {
+            throw 'The Komorebi DWM task belongs to a different installation.'
+        }
+        if ($task.State -ne 'Running') { Start-ScheduledTask -InputObject $task }
+    } else {
+        Start-HiddenProgram $taskHostPath | Out-Null
+    }
+    return
+}
+
+if ($Mode -eq 'Stop' -and !$ManagedCleanup) {
+    $taskHost = Get-DesktopProcess KomorebiStartup $taskHostPath
+    $stop = $null
+    if ($taskHost -and [Threading.EventWaitHandle]::TryOpenExisting('Local\PortableKomorebiDesktopHalt', [ref]$stop)) {
+        $null = $taskHost.Handle
+        try { $null = $stop.Set() } finally { $stop.Dispose() }
+        if (!$taskHost.WaitForExit(35000) -or $taskHost.ExitCode -ne 0) {
+            throw 'The Komorebi startup host did not stop cleanly.'
+        }
+        $deadline = [DateTime]::UtcNow.AddSeconds(3)
+        do {
+            $task = Get-ScheduledTask -TaskPath '\' -TaskName 'Komorebi DWM' -ErrorAction SilentlyContinue
+            if (!$task -or $task.Actions[0].Execute -ne $taskHostPath -or $task.State -ne 'Running') { return }
+            Start-Sleep -Milliseconds 100
+        } while ([DateTime]::UtcNow -lt $deadline)
+        throw 'The Komorebi DWM task is still running.'
+    }
+}
 
 $env:KOMOREBI_CONFIG_HOME = $profile
 $env:WHKD_CONFIG_HOME = $profile
@@ -24,8 +62,6 @@ $locked = $false
 $newDaemon = $null
 $newKeys = $null
 $newBridge = $null
-$stopSignal = $null
-$signalName = 'Local\PortableKomorebiDesktopStop'
 try {
     try { $locked = $mutex.WaitOne(15000) } catch [Threading.AbandonedMutexException] { $locked = $true }
     if (!$locked) { throw 'Another desktop startup operation is still running.' }
@@ -46,15 +82,14 @@ try {
         return
     }
     if ($Mode -eq 'Stop') {
-        $runningSignal = $null
-        if ([Threading.EventWaitHandle]::TryOpenExisting($signalName, [ref]$runningSignal)) {
-            try { $null = $runningSignal.Set() } finally { $runningSignal.Dispose() }
-        }
         if ($bridge) {
             $null = Invoke-HiddenProgram $bridgePath @('--stop')
             if (!$bridge.WaitForExit(5000)) { throw 'The gesture bridge did not stop.' }
         }
-        if ($hotkeys) { Stop-Process -InputObject $hotkeys }
+        if ($hotkeys) {
+            Stop-Process -InputObject $hotkeys
+            if (!$hotkeys.WaitForExit(3000)) { throw 'whkd did not stop.' }
+        }
         if ($daemon) {
             $null = Invoke-HiddenProgram $cli @('stop')
             if (!$daemon.WaitForExit(10000)) { throw 'Komorebi did not stop.' }
@@ -62,17 +97,15 @@ try {
         return
     }
 
-    if ($AtLogon) {
-        Add-Type -Namespace PortableDesktop -Name Win32 -MemberDefinition @'
-        [System.Runtime.InteropServices.DllImport("user32.dll")]
-        public static extern System.IntPtr GetShellWindow();
-'@
-        $deadline = [DateTime]::UtcNow.AddSeconds(20)
-        while ([PortableDesktop.Win32]::GetShellWindow() -eq [IntPtr]::Zero) {
-            if ([DateTime]::UtcNow -ge $deadline) { throw 'Windows Explorer is not ready.' }
-            Start-Sleep -Milliseconds 150
+    if ($Mode -eq 'ReloadHotkeys') {
+        if (!$ManagedStartup -or !$daemon -or !$bridge) { throw 'Use Alt+O to reload the running hotkeys.' }
+        if ($hotkeys) {
+            Stop-Process -InputObject $hotkeys
+            if (!$hotkeys.WaitForExit(3000)) { throw 'whkd did not stop for reload.' }
         }
-        $stopSignal = [Threading.EventWaitHandle]::new($false, [Threading.EventResetMode]::ManualReset, $signalName)
+        $newKeys = Start-HiddenProgram $hotkeyPath @("--config=$profile/whkdrc")
+        [IO.File]::WriteAllText($ManagedResult, [string]$newKeys.Id)
+        return
     }
 
     if (!$daemon) {
@@ -104,23 +137,9 @@ try {
     }
     if ($newKeys -and $newKeys.HasExited) { throw 'whkd exited during startup.' }
     $null = Invoke-HiddenProgram $bridgePath @('--self-test-link')
-    if ($AtLogon) {
-        $bridgeProcess = if ($newBridge) { $newBridge } else { $bridge }
-        $daemonExit = [Threading.EventWaitHandle]::new($false, [Threading.EventResetMode]::ManualReset)
-        $bridgeExit = [Threading.EventWaitHandle]::new($false, [Threading.EventResetMode]::ManualReset)
-        $daemonExit.SafeWaitHandle = [Microsoft.Win32.SafeHandles.SafeWaitHandle]::new($daemon.Handle, $false)
-        $bridgeExit.SafeWaitHandle = [Microsoft.Win32.SafeHandles.SafeWaitHandle]::new($bridgeProcess.Handle, $false)
-        $mutex.ReleaseMutex()
-        $locked = $false
-        try {
-            if ([Threading.WaitHandle]::WaitAny(@($stopSignal,$daemonExit,$bridgeExit)) -ne 0) {
-                throw 'Komorebi or the gesture bridge exited unexpectedly.'
-            }
-        } finally {
-            $daemonExit.Dispose()
-            $bridgeExit.Dispose()
-        }
-    }
+    if ($newKeys) { $hotkeys = $newKeys }
+    if ($newBridge) { $bridge = $newBridge }
+    [IO.File]::WriteAllText($ManagedResult, "$($daemon.Id),$($hotkeys.Id),$($bridge.Id)")
 } catch {
     "[{0:o}] {1}" -f [DateTime]::Now, $_.Exception.Message |
         Add-Content -LiteralPath "$root/logs/komorebi-startup-errors.txt"
@@ -133,7 +152,6 @@ try {
     }
     throw
 } finally {
-    if ($stopSignal) { $stopSignal.Dispose() }
     if ($locked) { $mutex.ReleaseMutex() }
     $mutex.Dispose()
 }

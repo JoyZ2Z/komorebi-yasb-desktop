@@ -287,6 +287,8 @@ impl From<&WindowManager> for State {
                                 .initial_window_placement_rules
                                 .clone(),
                             scrolling: None,
+                            scrolling_width_targets: Vec::new(),
+                            scrolling_min_widths: HashMap::new(),
                             scrolling_minimized: Default::default(),
                             minimized_origins: HashMap::new(),
                         })

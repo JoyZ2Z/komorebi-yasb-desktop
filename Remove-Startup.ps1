@@ -7,22 +7,11 @@ $runtime = Join-Path $rootPath runtime
 $log = Join-Path $rootPath 'previous-touchpad.json'
 if (!(Test-Path -LiteralPath $log)) { throw 'The installation record was not found.' }
 . "$PSScriptRoot/scripts/Touchpad.ps1"
+. "$PSScriptRoot/scripts/Startup.ps1"
 $record = Get-Content -LiteralPath $log -Raw | ConvertFrom-Json -AsHashtable
 $previous = if ($record.Contains('Previous')) { $record.Previous } else { $record }
 $applied = if ($record.Contains('Applied')) { $record.Applied } else { @{ FourFingerSlideEnabled=0 } }
-$tasks = @(
-    @{ Name='Komorebi DWM'; Script='WorkspacePanTrial.ps1' },
-    @{ Name='YASB Reborn'; Script='Start-Yasb.ps1' }
-)
-$owned = @(foreach ($target in $tasks) {
-    $task = Get-ScheduledTask -TaskPath '\' -TaskName $target.Name -ErrorAction SilentlyContinue
-    if (!$task) { continue }
-    $expected = Join-Path $runtime $target.Script
-    if ($task.Actions.Count -ne 1 -or $task.Actions[0].Arguments -notlike "*$([WildcardPattern]::Escape($expected))*") {
-        throw "Task '$($task.TaskName)' belongs to a different installation."
-    }
-    $task
-})
+$owned = @(foreach ($name in 'Komorebi DWM', 'YASB Reborn') { Get-OwnedPortableTask $rootPath $name })
 if (!$PSCmdlet.ShouldProcess($rootPath, 'Stop this installation, remove its logon tasks, and restore the touchpad setting')) { return }
 
 foreach ($task in $owned) { Disable-ScheduledTask -InputObject $task | Out-Null }

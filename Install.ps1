@@ -25,6 +25,7 @@ if ($Root.Length -gt 140) { throw 'Use a short installation directory, preferabl
 . "$PSScriptRoot/scripts/Dependencies.ps1"
 . "$PSScriptRoot/scripts/Profiles.ps1"
 . "$PSScriptRoot/scripts/Touchpad.ps1"
+. "$PSScriptRoot/scripts/Startup.ps1"
 $taskNames = @('Komorebi DWM','YASB Reborn')
 $shouldRegister = !$PrepareOnly -and !$BuildOnly
 if ($shouldRegister) {
@@ -34,7 +35,7 @@ if ($shouldRegister) {
         }
     }
     $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
-    if (Get-Process -Name komorebi,yasb,whkd,KomorebiTouchpadPan -ErrorAction SilentlyContinue | Where-Object SessionId -eq $session) {
+    if (Get-Process -Name komorebi,yasb,whkd,KomorebiTouchpadPan,KomorebiStartup -ErrorAction SilentlyContinue | Where-Object SessionId -eq $session) {
         throw 'Close existing Komorebi, YASB, whkd and gesture bridge instances first.'
     }
 }
@@ -42,7 +43,7 @@ if ($shouldRegister) {
 $stage = Join-Path $parent ('kd-' + [guid]::NewGuid().ToString('N').Substring(0,8))
 $cache = Join-Path $parent 'KomoDesk-build-cache'
 $null = New-Item -ItemType Directory -Path "$stage/runtime/bin","$stage/profiles","$stage/scripts","$stage/yasb/app","$stage/fonts" -Force
-Copy-Item -LiteralPath "$PSScriptRoot/runtime/WorkspacePanTrial.ps1","$PSScriptRoot/runtime/TouchpadPan.cs","$PSScriptRoot/runtime/Start-Yasb.ps1","$PSScriptRoot/runtime/FocusScrollingColumn.ps1" -Destination "$stage/runtime"
+Copy-Item -LiteralPath "$PSScriptRoot/runtime/WorkspacePanTrial.ps1","$PSScriptRoot/runtime/KomorebiStartup.cs","$PSScriptRoot/runtime/TouchpadPan.cs","$PSScriptRoot/runtime/Start-Yasb.ps1","$PSScriptRoot/runtime/FocusScrollingColumn.ps1" -Destination "$stage/runtime"
 Copy-Item -LiteralPath "$PSScriptRoot/scripts/Native.ps1" -Destination "$stage/scripts"
 Copy-Item -LiteralPath "$PSScriptRoot/templates/windows-touchpad.json" -Destination "$stage/profiles"
 try {
@@ -58,6 +59,10 @@ try {
         & $compiler /nologo /target:winexe /optimize+ /r:System.Windows.Forms.dll "/out:$bridgeExe" $bridgeSource
         if ($LASTEXITCODE -ne 0) { throw 'The touchpad bridge build failed.' }
         $null = Invoke-HiddenProgram $bridgeExe @('--self-test')
+        $startupSource = Join-Path $stage 'runtime/KomorebiStartup.cs'
+        $startupExe = Join-Path $stage 'runtime/bin/KomorebiStartup.exe'
+        & $compiler /nologo /target:winexe /platform:x64 /optimize+ "/out:$startupExe" $startupSource
+        if ($LASTEXITCODE -ne 0) { throw 'The Komorebi startup host build failed.' }
         Write-Host 'Staging YASB 3.0.0 Dev 6c57d5f0...'
         Install-YasbRuntime $cache "$stage/yasb/app" $YasbMsi $PythonExe
         Get-DesktopFonts $cache "$stage/fonts"
@@ -79,32 +84,14 @@ $previousTouchpad = Get-PortableTouchpadSettings $touchpadSettings.Keys
 [ordered]@{ Previous=$previousTouchpad; Applied=$touchpadSettings } |
     ConvertTo-Json | Set-Content -LiteralPath "$Root/previous-touchpad.json"
 
-$user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
-$principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
-$trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
-$options = @{
-    MultipleInstances = 'IgnoreNew'
-    StartWhenAvailable = $true
-    AllowStartIfOnBatteries = $true
-    DontStopIfGoingOnBatteries = $true
-    ExecutionTimeLimit = [TimeSpan]::Zero
-    RestartCount = 3
-    RestartInterval = [TimeSpan]::FromMinutes(1)
-}
-$settings = New-ScheduledTaskSettingsSet @options
-$pwshPath = Join-Path $PSHOME pwsh.exe
-$prefix = '-NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File'
-$komoArgs = '{0} "{1}" -Mode Start -AtLogon' -f $prefix, (Join-Path $Root 'runtime/WorkspacePanTrial.ps1')
-$yasbArgs = '{0} "{1}"' -f $prefix, (Join-Path $Root 'runtime/Start-Yasb.ps1')
-$komoAction = New-ScheduledTaskAction -Execute $pwshPath -Argument $komoArgs -WorkingDirectory "$Root/runtime"
-$yasbAction = New-ScheduledTaskAction -Execute $pwshPath -Argument $yasbArgs -WorkingDirectory "$Root/runtime"
+$actions = Get-PortableStartupActions $Root
 $registered = [Collections.Generic.List[string]]::new()
 $applyingTouchpad = $false
 try {
-    $null = Register-ScheduledTask -TaskName $taskNames[0] -Action $komoAction -Trigger $trigger -Principal $principal -Settings $settings
-    $registered.Add($taskNames[0])
-    $null = Register-ScheduledTask -TaskName $taskNames[1] -Action $yasbAction -Trigger $trigger -Principal $principal -Settings $settings
-    $registered.Add($taskNames[1])
+    foreach ($name in $taskNames) {
+        $null = Register-PortableStartupTask $name $actions[$name]
+        $registered.Add($name)
+    }
     $applyingTouchpad = $true
     Set-PortableTouchpadSettings $touchpadSettings
 } catch {

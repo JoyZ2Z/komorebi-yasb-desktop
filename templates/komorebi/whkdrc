@@ -2,7 +2,7 @@
 
 # Reload whkd configuration
 # alt + o                 : taskkill /f /im whkd.exe && start /b whkd # if shell is cmd
-alt + o : $sid = [Diagnostics.Process]::GetCurrentProcess().SessionId; $keys = @(Get-Process whkd -ErrorAction SilentlyContinue | Where-Object SessionId -eq $sid); if ($keys.Count -ne 1) { return }; Stop-Process -InputObject $keys[0] -ErrorAction Stop; Start-Process '@@BIN@@/whkd.exe' -ArgumentList ('--config=' + [char]34 + '@@KOMO_PROFILE@@/whkdrc' + [char]34) -WindowStyle Hidden
+alt + o : $reload = [Threading.EventWaitHandle]::OpenExisting('Local\PortableKomorebiDesktopReloadHotkeys'); try { $null = $reload.Set() } finally { $reload.Dispose() }
 alt + shift + o         : & '@@BIN@@/komorebic-no-console.exe' replace-configuration '@@KOMO_PROFILE@@/komorebi.json'
 
 alt + i                 : & '@@BIN@@/komorebic-no-console.exe' toggle-shortcuts

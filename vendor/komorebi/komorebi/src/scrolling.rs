@@ -34,6 +34,20 @@ use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 
 #[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ScrollingWidthTarget {
+    container_id: String,
+    hwnd: isize,
+    rect: Rect,
+    width: i32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ScrollingMinWidth {
+    container_id: String,
+    width: i32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 struct MinimizedTile {
     container: String,
     window_index: usize,
@@ -93,6 +107,27 @@ pub(crate) fn scrolling_options(layout_options: Option<LayoutOptions>) -> Option
 
 /// How much wider than its column a window can be before it is taken to refuse to be narrower.
 const WIDTH_TOLERANCE: i32 = 16;
+
+/// A fullscreen surface has chosen the monitor's bounds itself. Its width is
+/// not a response to the tile's latest placement, even after animations settle.
+fn measurable_width_excess(actual: &Rect, placed: &Rect, monitors: &[Rect]) -> Option<i32> {
+    let excess = actual.right - placed.right;
+    if excess <= WIDTH_TOLERANCE {
+        return None;
+    }
+
+    const FULLSCREEN_TOLERANCE: u32 = 2;
+    let fullscreen = monitors.iter().any(|monitor| {
+        actual.left.abs_diff(monitor.left) <= FULLSCREEN_TOLERANCE
+            && actual.top.abs_diff(monitor.top) <= FULLSCREEN_TOLERANCE
+            && (actual.left + actual.right).abs_diff(monitor.left + monitor.right)
+                <= FULLSCREEN_TOLERANCE
+            && (actual.top + actual.bottom).abs_diff(monitor.top + monitor.bottom)
+                <= FULLSCREEN_TOLERANCE
+    });
+
+    (!fullscreen).then_some(excess)
+}
 
 /// Whether what windows say about their size can be trusted to be what they will stay at: their
 /// moves are done by the time they are asked, and none is being animated.
@@ -225,6 +260,72 @@ pub(crate) fn animations_enabled() -> bool {
 }
 
 impl Workspace {
+    /// Pair each requested width with the window that actually received it.
+    pub(crate) fn record_scrolling_width_targets(&mut self, hidden: &[bool], parked: &[bool]) {
+        self.scrolling_width_targets.clear();
+        let Some(space) = self.scrolling.as_ref() else {
+            return;
+        };
+
+        for (idx, (container, rect)) in self
+            .containers
+            .elements()
+            .iter()
+            .zip(&self.latest_layout)
+            .enumerate()
+        {
+            if hidden.get(idx).copied().unwrap_or_default()
+                || parked.get(idx).copied().unwrap_or_default()
+            {
+                continue;
+            }
+            if let Some(window) = container.focused_window()
+                && let Some(width) = space.column_width(&container.id)
+            {
+                self.scrolling_width_targets.push(ScrollingWidthTarget {
+                    container_id: container.id.clone(),
+                    hwnd: window.hwnd,
+                    rect: *rect,
+                    width: width.round() as i32,
+                });
+            }
+        }
+    }
+
+    /// Only the windows currently shown in a column can set its inferred floor.
+    fn sync_scrolling_width_limits(&mut self) {
+        let Some(space) = self.scrolling.as_mut() else {
+            return;
+        };
+        let containers = self.containers.elements();
+        self.scrolling_min_widths.retain(|hwnd, minimum| {
+            containers.iter().any(|container| {
+                container.id == minimum.container_id && container.contains_window(*hwnd)
+            })
+        });
+
+        let mut columns: HashMap<String, Option<i32>> = HashMap::new();
+        for container in containers {
+            let Some(column) = space.column_of(&container.id) else {
+                continue;
+            };
+            let minimum = columns.entry(column[0].clone()).or_default();
+            if let Some(window) = container.focused_window()
+                && let Some(learned) = self.scrolling_min_widths.get(&window.hwnd)
+            {
+                *minimum = Some(minimum.unwrap_or_default().max(learned.width));
+            }
+        }
+
+        for (id, minimum) in columns {
+            if let Some((previous, maximum)) = space.width_limits(&id)
+                && previous != minimum
+            {
+                space.set_width_limits(&id, minimum, maximum);
+            }
+        }
+    }
+
     /// Learn from what windows turned out to be when they were sent to where the layout put them,
     /// which is that some of them are wider than the layout said and will not be any narrower.
     ///
@@ -234,66 +335,100 @@ impl Workspace {
     ///
     /// `around_window` is what a column takes up around its window on either side, and the strip
     /// is `viewport_width` wide. Returns whether any column changed.
-    pub(crate) fn adopt_actual_widths(&mut self, around_window: i32, viewport_width: i32) -> bool {
+    pub(crate) fn adopt_actual_widths(
+        &mut self,
+        around_window: i32,
+        viewport_width: i32,
+        monitors: &[Rect],
+    ) -> bool {
         // a window that is still on its way, or whose move was only asked for, is not what it
         // is going to be, and taking its size for a minimum would make the column too wide for good
         if !window_sizes_are_settled() {
             return false;
         }
 
-        let Some(space) = self.scrolling.as_mut() else {
+        self.adopt_settled_scrolling_widths(around_window, viewport_width, monitors, |hwnd| {
+            if WindowsApi::is_zoomed(hwnd) || WindowsApi::is_iconic(hwnd) {
+                return None;
+            }
+            WindowsApi::window_rect(hwnd).ok()
+        })
+    }
+
+    fn adopt_settled_scrolling_widths(
+        &mut self,
+        around_window: i32,
+        viewport_width: i32,
+        monitors: &[Rect],
+        mut measure: impl FnMut(isize) -> Option<Rect>,
+    ) -> bool {
+        let Some(space) = self.scrolling.as_ref() else {
             return false;
         };
 
         let mut adopted = false;
 
-        for (idx, container) in self.containers.elements().iter().enumerate() {
-            let Some(placed) = self.latest_layout.get(idx) else {
-                continue;
-            };
-
-            // a stack is one tile and as wide as the widest of its windows needs
-            let excess = container
-                .windows()
-                .iter()
-                // a window that is hidden has not been where it was told to be
-                .filter(|window| !crate::HIDDEN_HWNDS.lock().contains(&window.hwnd))
-                .filter_map(|window| WindowsApi::window_rect(window.hwnd).ok())
-                .map(|actual| actual.right - placed.right)
-                .max()
-                .unwrap_or_default();
-
-            // a window that is not wider than it was sent to be, give or take what rounding, the
-            // borders of the window and a terminal's grid of cells do to it, has nothing to say
-            if excess <= WIDTH_TOLERANCE {
+        for target in &self.scrolling_width_targets {
+            // Stack/unstack may replace the front window or make it a new
+            // container, and consume/expel can give an existing tile a new width.
+            let same_target = self.containers.elements().iter().any(|container| {
+                container.id == target.container_id
+                    && container
+                        .focused_window()
+                        .is_some_and(|window| window.hwnd == target.hwnd)
+            });
+            if !same_target
+                || crate::HIDDEN_HWNDS.lock().contains(&target.hwnd)
+                || space
+                    .column_width(&target.container_id)
+                    .is_none_or(|width| width.round() as i32 != target.width)
+            {
                 continue;
             }
-
-            let Some(width) = space.column_width(&container.id) else {
+            let Some(excess) = measure(target.hwnd)
+                .filter(|actual| {
+                    // A resize response should still be at the requested origin.
+                    actual.left.abs_diff(target.rect.left) <= WIDTH_TOLERANCE as u32
+                        && actual.top.abs_diff(target.rect.top) <= WIDTH_TOLERANCE as u32
+                })
+                .and_then(|actual| measurable_width_excess(&actual, &target.rect, monitors))
+            else {
                 continue;
             };
-            let Some((min, max)) = space.width_limits(&container.id) else {
-                continue;
-            };
 
-            let needed = ((width.round() as i32) + excess)
+            let needed = (target.width + excess)
                 .min(viewport_width)
                 .max(around_window);
 
-            if min.is_some_and(|min| min >= needed) {
+            if self
+                .scrolling_min_widths
+                .get(&target.hwnd)
+                .is_some_and(|minimum| {
+                    minimum.container_id == target.container_id && minimum.width >= needed
+                })
+            {
                 continue;
             }
 
             tracing::info!(
                 "a window in column {} is {excess}px wider than the {}px that it was placed at, so the column will not be narrower than {needed}px",
-                container.id,
-                placed.right
+                target.container_id,
+                target.rect.right
             );
 
-            space.set_width_limits(&container.id, Some(needed), max);
+            self.scrolling_min_widths.insert(
+                target.hwnd,
+                ScrollingMinWidth {
+                    container_id: target.container_id.clone(),
+                    width: needed,
+                },
+            );
             adopted = true;
         }
 
+        if adopted {
+            self.sync_scrolling_width_limits();
+        }
         adopted
     }
 
@@ -524,11 +659,30 @@ impl Workspace {
         container_padding: i32,
     ) -> Vec<ScrollingPlacement> {
         self.sync_scrolling(scrolling::viewport_of(work_area));
+        self.sync_scrolling_width_limits();
 
-        self.scrolling
-            .as_ref()
-            .map(|space| scrolling::place(space, work_area, container_padding))
-            .unwrap_or_default()
+        let Some(space) = &self.scrolling else {
+            return Vec::new();
+        };
+        let placements = scrolling::place(space, work_area, container_padding);
+
+        // Windows owns the dragged HWND until release. Lay out its neighbours
+        // against the real edge, even if normal fit/centering moved the strip.
+        if let Some((hwnd, actual_left)) = crate::live_resize::resize_preview_anchor()
+            && let Some(idx) = self.container_idx_for_window(hwnd)
+            && let Some(placement) = placements.get(idx)
+        {
+            let tile_left =
+                placement.rect.left + self.globals.border_offset + self.globals.border_width;
+            if tile_left != actual_left {
+                // Preview coordinates do not feed the committed Scrolling model.
+                let mut preview = space.clone();
+                preview.pan_by(f64::from(actual_left - tile_left));
+                return scrolling::place(&preview, work_area, container_padding);
+            }
+        }
+
+        placements
     }
 
     /// Where the container that a new window gets goes, if the strip has a say: after the last
@@ -851,6 +1005,8 @@ impl Workspace {
     ///
     /// The focused column stays where it is on screen unless it has to scroll to stay in view.
     pub(crate) fn reset_scrolling_sizes(&mut self) {
+        self.scrolling_width_targets.clear();
+        self.scrolling_min_widths.clear();
         if let Some(space) = self.scrolling.as_mut() {
             space.reset_widths();
             space.reset_heights();
@@ -1217,13 +1373,190 @@ mod tests {
     }
 
     #[test]
+    fn scrolling_resize_preview_follows_the_dragged_edge_without_moving_the_model() {
+        let mut workspace = workspace(2, 3);
+        workspace.focus_container(1);
+        let normal = workspace.layout_scrolling(&AREA, 3);
+        let actual_left = normal[1].rect.left + 438;
+        let preview = {
+            let _resize = crate::live_resize::Snapping::for_drag(2, actual_left);
+            workspace.layout_scrolling(&AREA, 3)
+        };
+
+        assert_eq!(preview[1].rect.left, actual_left);
+        assert_eq!(
+            preview[1].rect.left - preview[0].rect.left - preview[0].rect.right,
+            normal[1].rect.left - normal[0].rect.left - normal[0].rect.right
+        );
+        assert_eq!(workspace.layout_scrolling(&AREA, 3), normal);
+    }
+
+    #[test]
+    fn fullscreen_bounds_do_not_become_a_columns_minimum_width() {
+        let monitor = Rect {
+            left: 0,
+            top: 0,
+            right: 3120,
+            bottom: 2080,
+        };
+        let previous_tile = Rect {
+            left: 1229,
+            top: 79,
+            right: 1542,
+            bottom: 1990,
+        };
+        assert_eq!(
+            measurable_width_excess(&monitor, &previous_tile, &[monitor]),
+            None
+        );
+
+        let application_minimum = Rect {
+            right: 1700,
+            ..previous_tile
+        };
+        assert_eq!(
+            measurable_width_excess(&application_minimum, &previous_tile, &[monitor]),
+            Some(158)
+        );
+        let near_full_tiled_window = Rect {
+            left: 11,
+            right: 3098,
+            ..previous_tile
+        };
+        assert!(
+            measurable_width_excess(&near_full_tiled_window, &previous_tile, &[monitor]).is_some()
+        );
+    }
+
+    #[test]
+    fn unstack_does_not_turn_the_old_stack_width_into_a_minimum() {
+        let mut workspace = workspace_from(2, 5101, 2);
+        workspace.focus_container(0);
+        let unstacked_hwnd = 5103;
+        workspace
+            .focused_container_mut()
+            .unwrap()
+            .add_window(Window::from(unstacked_hwnd));
+        workspace.layout_scrolling(&AREA, 0);
+        workspace.toggle_scrolling_full_width();
+        workspace.latest_layout = workspace
+            .layout_scrolling(&AREA, 0)
+            .into_iter()
+            .map(|p| p.rect)
+            .collect();
+        workspace.record_scrolling_width_targets(&[], &[]);
+        let former_stack_rect = workspace.latest_layout[0];
+
+        // This is the detach used by Alt+semicolon. Another layout operation
+        // can already have synced the new strip before old physical sizes settle.
+        workspace.new_container_for_focused_window().unwrap();
+        workspace.sync_scrolling_containers();
+        let detached_idx = workspace.container_idx_for_window(unstacked_hwnd).unwrap();
+        assert_eq!(detached_idx, 1);
+        let detached_id = workspace.containers().get(detached_idx).unwrap().id.clone();
+        let space = workspace.scrolling.as_ref().unwrap();
+        assert_eq!(space.column_width(&detached_id), Some(600.0));
+        // The previous index-only check attributes the stack's 1200px rectangle
+        // to the 600px tile that occupied position 1 before unstack.
+        assert_eq!(
+            measurable_width_excess(
+                &former_stack_rect,
+                &workspace.latest_layout[detached_idx],
+                &[]
+            ),
+            Some(600)
+        );
+
+        assert!(
+            !workspace.adopt_settled_scrolling_widths(0, AREA.right, &[], |hwnd| {
+                (hwnd == unstacked_hwnd).then_some(former_stack_rect)
+            })
+        );
+        assert_eq!(
+            workspace.layout_scrolling(&AREA, 0)[detached_idx]
+                .rect
+                .right,
+            600
+        );
+        workspace.latest_layout = workspace
+            .layout_scrolling(&AREA, 0)
+            .into_iter()
+            .map(|p| p.rect)
+            .collect();
+        workspace.record_scrolling_width_targets(&[], &[]);
+
+        // A genuinely wider window can still be measured after its own placement.
+        let actual = Rect {
+            right: 675,
+            ..workspace.latest_layout[detached_idx]
+        };
+        assert!(
+            workspace.adopt_settled_scrolling_widths(0, AREA.right, &[], |hwnd| {
+                (hwnd == unstacked_hwnd).then_some(actual)
+            })
+        );
+        assert_eq!(
+            workspace.layout_scrolling(&AREA, 0)[detached_idx]
+                .rect
+                .right,
+            675
+        );
+    }
+
+    #[test]
+    fn a_verified_floor_follows_the_visible_tab_and_ignores_a_stale_position() {
+        let mut workspace = workspace_from(2, 5201, 2);
+        workspace.focus_container(0);
+        workspace
+            .focused_container_mut()
+            .unwrap()
+            .add_window(Window::from(5203));
+        workspace.latest_layout = workspace
+            .layout_scrolling(&AREA, 0)
+            .into_iter()
+            .map(|p| p.rect)
+            .collect();
+        workspace.record_scrolling_width_targets(&[], &[]);
+        let tile = workspace.latest_layout[0];
+
+        let stale = Rect {
+            left: tile.left + 250,
+            right: 1200,
+            ..tile
+        };
+        assert!(
+            !workspace.adopt_settled_scrolling_widths(0, AREA.right, &[], |hwnd| {
+                (hwnd == 5203).then_some(stale)
+            })
+        );
+
+        let accepted = Rect { right: 900, ..tile };
+        assert!(
+            workspace.adopt_settled_scrolling_widths(0, AREA.right, &[], |hwnd| {
+                (hwnd == 5203).then_some(accepted)
+            })
+        );
+        assert_eq!(workspace.layout_scrolling(&AREA, 0)[0].rect.right, 900);
+
+        workspace.focused_container_mut().unwrap().focus_window(0);
+        assert_eq!(workspace.layout_scrolling(&AREA, 0)[0].rect.right, 600);
+        workspace.focused_container_mut().unwrap().focus_window(1);
+        assert_eq!(workspace.layout_scrolling(&AREA, 0)[0].rect.right, 900);
+    }
+
+    #[test]
     fn retiling_forgets_what_windows_were_found_to_refuse() {
         let mut workspace = workspace(3, 3);
         workspace.layout_scrolling(&AREA, 0);
 
         let id = workspace.containers().iter().next().unwrap().id.clone();
-        let space = workspace.scrolling.as_mut().unwrap();
-        space.set_width_limits(&id, Some(900), None);
+        workspace.scrolling_min_widths.insert(
+            1,
+            ScrollingMinWidth {
+                container_id: id,
+                width: 900,
+            },
+        );
         assert_eq!(workspace.layout_scrolling(&AREA, 0)[0].rect.right, 900);
 
         workspace.reset_scrolling_sizes();

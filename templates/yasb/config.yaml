@@ -11,6 +11,7 @@ bars:
     thickness: 34
     reserve_space: true
     always_on_top: true
+    hide_on_fullscreen: true
     backdrop: true
     animation:
       type: none
