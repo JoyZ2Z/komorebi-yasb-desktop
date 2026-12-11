@@ -1,5 +1,7 @@
 function Get-VerifiedDownload {
     param([string] $Url, [string] $Destination, [string] $Sha256)
+    $ProgressPreference = 'SilentlyContinue'
+    if ($Sha256 -and (Test-Path -LiteralPath $Destination) -and (Get-FileHash -LiteralPath $Destination).Hash -eq $Sha256) { return }
     $temp = "$Destination.partial"
     Invoke-WebRequest -Uri $Url -OutFile $temp -TimeoutSec 300 -ErrorAction Stop
     if ($Sha256 -and (Get-FileHash -LiteralPath $temp).Hash -ne $Sha256) {
@@ -34,13 +36,13 @@ function Use-Msvc {
     }
     if (!$install) { throw 'MSVC x64 was not found after installer completion.' }
     $vc = Get-ChildItem -LiteralPath (Join-Path $install 'VC/Tools/MSVC') -Directory |
+        Where-Object { $_.Name -match '^\d+(\.\d+){1,3}$' -and (Test-Path -LiteralPath "$($_.FullName)/bin/Hostx64/x64/link.exe") } |
         Sort-Object { [version]$_.Name } -Descending |
-        Where-Object { Test-Path -LiteralPath "$($_.FullName)/bin/Hostx64/x64/link.exe" } |
         Select-Object -First 1
     $sdk = (Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows Kits\Installed Roots').KitsRoot10
     $sdkLib = Get-ChildItem -LiteralPath "$sdk/Lib" -Directory |
-        Sort-Object { [version]$_.Name } -Descending |
         Where-Object { (Test-Path "$($_.FullName)/ucrt/x64/ucrt.lib") -and (Test-Path "$($_.FullName)/um/x64/kernel32.lib") } |
+        Sort-Object { [version]$_.Name } -Descending |
         Select-Object -First 1
     if (!$vc -or !$sdkLib) { throw 'Add the MSVC x64 tools and a Windows SDK using Visual Studio Installer.' }
     $tool = $vc.FullName
@@ -60,10 +62,13 @@ function Build-Komorebi {
     }
     if (!(Test-Path -LiteralPath $rustup)) { throw 'Rustup was not found. Open a new shell and rerun setup.' }
     $toolchain = '1.96.0-x86_64-pc-windows-msvc'
-    & $rustup toolchain install $toolchain --profile minimal
-    if ($LASTEXITCODE -ne 0) { throw 'Rust toolchain setup failed.' }
+    $null = & $rustup run $toolchain rustc --version 2>$null
+    if ($LASTEXITCODE -ne 0) {
+        & $rustup toolchain install $toolchain --profile minimal
+        if ($LASTEXITCODE -ne 0) { throw 'Rust toolchain setup failed.' }
+    }
     $cargo = Join-Path (Split-Path $rustup) cargo.exe
-    $target = Join-Path $Cache cargo
+    $target = if ($env:CARGO_TARGET_DIR) { [IO.Path]::GetFullPath($env:CARGO_TARGET_DIR) } else { Join-Path $Cache cargo }
     & $cargo "+$toolchain" build --locked --release --manifest-path "$Repo/vendor/komorebi/Cargo.toml" --target-dir $target -p komorebi -p komorebic -p komorebic-no-console --bins
     if ($LASTEXITCODE -ne 0) { throw 'The Komorebi build failed.' }
     foreach ($name in @('komorebi','komorebic','komorebic-no-console','komorebi-empty-workspace','komorebi-remember-float','komorebi-window-action')) {
@@ -109,7 +114,7 @@ function Install-YasbRuntime {
         & $PythonExe -m venv "$Cache/yasb-venv"
         if ($LASTEXITCODE -ne 0) { throw 'Could not create the YASB build environment.' }
         $venvPython = Join-Path $Cache 'yasb-venv/Scripts/python.exe'
-        & $venvPython -m pip install --disable-pip-version-check --progress-bar off "$source[packaging]"
+        & $venvPython -m pip install --disable-pip-version-check --progress-bar off --constraint "$PSScriptRoot/yasb-build-constraints.txt" "$source[packaging]"
         if ($LASTEXITCODE -ne 0) { throw 'Could not install the pinned YASB build dependencies.' }
         $settings = Join-Path $source 'src/settings.py'
         $settingsText = [IO.File]::ReadAllText($settings).Replace('RELEASE_CHANNEL = "stable"', 'RELEASE_CHANNEL = "dev-6c57d5f0"')
@@ -127,7 +132,7 @@ function Install-YasbRuntime {
 
 function Get-DesktopFonts {
     param([string] $Cache, [string] $Destination)
-    Get-VerifiedDownload 'https://github.com/ryanoasis/nerd-fonts/releases/download/v3.4.0/CascadiaCode.zip' "$Cache/CascadiaCode.zip"
+    Get-VerifiedDownload 'https://github.com/ryanoasis/nerd-fonts/releases/download/v3.5.1/CascadiaCode.zip' "$Cache/CascadiaCode.zip" '1298BF92698AFA06185CF1D05E6AE05F2D8A1E8C3CB45DDF4C3035168AB342A1'
     Expand-Archive -LiteralPath "$Cache/CascadiaCode.zip" -DestinationPath "$Cache/CascadiaCode" -Force
     foreach ($name in @('Regular','Bold')) {
         $font = Get-ChildItem -LiteralPath "$Cache/CascadiaCode" -Filter "CaskaydiaCoveNerdFontPropo-$name.ttf" -Recurse -File | Select-Object -First 1
@@ -142,11 +147,24 @@ function Install-DesktopFonts {
     $key = 'HKCU:\Software\Microsoft\Windows NT\CurrentVersion\Fonts'
     $null = New-Item -ItemType Directory -Path $fonts -Force
     if (!(Test-Path -LiteralPath $key)) { $null = New-Item -Path $key }
+    Add-Type -Namespace PortableDesktop -Name FontResources -MemberDefinition @'
+        [System.Runtime.InteropServices.DllImport("gdi32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+        public static extern int AddFontResource(string path);
+        [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+        public static extern bool SendNotifyMessage(System.IntPtr handle, uint message, System.IntPtr wParam, System.IntPtr lParam);
+'@
+    $added = $false
     foreach ($name in @('Regular','Bold')) {
         $file = "CaskaydiaCoveNerdFontPropo-$name.ttf"
         $target = Join-Path $fonts $file
         $value = "CaskaydiaCove Nerd Font Propo $name (TrueType)"
-        if (!(Test-Path -LiteralPath $target)) { Copy-Item -LiteralPath "$Source/$file" -Destination $target }
+        if (!(Test-Path -LiteralPath $target)) {
+            Copy-Item -LiteralPath "$Source/$file" -Destination $target
+            if ([PortableDesktop.FontResources]::AddFontResource($target) -gt 0) { $added = $true }
+        }
         $null = New-ItemProperty -LiteralPath $key -Name $value -Value $target -PropertyType String -Force
+    }
+    if ($added) {
+        $null = [PortableDesktop.FontResources]::SendNotifyMessage([IntPtr]0xffff, 0x001d, [IntPtr]::Zero, [IntPtr]::Zero)
     }
 }

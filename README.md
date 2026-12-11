@@ -45,7 +45,7 @@ cd komorebi-yasb-desktop
 - `.\setup.cmd -BuildOnly -Root C:\Temp\KomoDesk-build` 另构建并封装程序，供隔离验证。
 - 默认安装会创建 `Komorebi DWM` 和 `YASB Reborn` 两项登录任务。使用 `-NoStart` 可以延迟到下次登录再启动。已有同名任务时，先迁移或卸下旧桌面。
 - 检查 Komorebi、whkd 和触控板连接，运行 `pwsh -NoProfile -File "$env:LOCALAPPDATA\KomoDesk\runtime\WorkspacePanTrial.ps1" -Mode Health`。运行日志和启动错误在安装目录的 `logs` 和 `profiles/yasb`。
-- 恢复本次版本可重新克隆并运行安装。升级前保留旧安装目录及任务备份。恢复时优先备份 `profiles`，其中可能包含后来写入的浮动偏好。
+- 恢复这份已验证快照时，在新克隆的仓库里运行 `git switch --detach desktop-2026-12-11`，再执行安装。升级前保留旧安装目录及任务备份。恢复时优先备份 `profiles`，其中可能包含后来写入的浮动偏好。
 - `.\setup.cmd -Root C:\Temp\KomoDesk-other` 可指定安装位置。安装程序要求新目录，以避免覆盖现有设置。登录任务指向安装目录，所以搬移目录后需要重新安装。
 - 移除本仓库安装的登录任务并恢复安装前的系统四指滑动值，运行 `pwsh -ExecutionPolicy Bypass -File .\Remove-Startup.ps1`。该脚本保留安装目录。
 
@@ -53,4 +53,4 @@ cd komorebi-yasb-desktop
 
 - [Komorebi 上游基线 72aa4c97](https://github.com/LGUG2Z/komorebi/tree/72aa4c97ade72b802a008bdba4bf59cca04df665) · [随源码保留的许可](vendor/komorebi/LICENSE.md)
 - [YASB 固定提交 6c57d5f0](https://github.com/amnweb/yasb/tree/6c57d5f04035bdf2ca7da714ce5ff43fac276882) · [YASB 许可](THIRD_PARTY/YASB-LICENSE.txt)
-- [whkd v0.2.10](https://github.com/LGUG2Z/whkd/releases/tag/v0.2.10) · [Nerd Fonts v3.4.0](https://github.com/ryanoasis/nerd-fonts/releases/tag/v3.4.0) · [Python 3.15.0 NuGet 包](https://www.nuget.org/packages/python/3.15.0)
+- [whkd v0.2.10](https://github.com/LGUG2Z/whkd/releases/tag/v0.2.10) · [Nerd Fonts v3.5.1](https://github.com/ryanoasis/nerd-fonts/releases/tag/v3.5.1) · [Python 3.15.0 NuGet 包](https://www.nuget.org/packages/python/3.15.0)

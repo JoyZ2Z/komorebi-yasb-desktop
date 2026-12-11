@@ -51,9 +51,11 @@ try {
         Build-Komorebi $PSScriptRoot $cache "$stage/runtime/bin"
         Install-Hotkeys $cache "$stage/runtime/bin"
         $compiler = Join-Path $env:WINDIR 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
-        & $compiler /nologo /target:winexe /optimize+ /r:System.Windows.Forms.dll "/out:$stage/runtime/bin/KomorebiTouchpadPan.exe" "$stage/runtime/TouchpadPan.cs"
+        $bridgeSource = Join-Path $stage 'runtime/TouchpadPan.cs'
+        $bridgeExe = Join-Path $stage 'runtime/bin/KomorebiTouchpadPan.exe'
+        & $compiler /nologo /target:winexe /optimize+ /r:System.Windows.Forms.dll "/out:$bridgeExe" $bridgeSource
         if ($LASTEXITCODE -ne 0) { throw 'The touchpad bridge build failed.' }
-        $null = Invoke-HiddenProgram "$stage/runtime/bin/KomorebiTouchpadPan.exe" @('--self-test')
+        $null = Invoke-HiddenProgram $bridgeExe @('--self-test')
         Write-Host 'Staging YASB 3.0.0 Dev 6c57d5f0...'
         Install-YasbRuntime $cache "$stage/yasb/app" $YasbMsi $PythonExe
         Get-DesktopFonts $cache "$stage/fonts"
