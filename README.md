@@ -37,7 +37,7 @@ cd komorebi-yasb-desktop
 | 移动窗口到最近的空工作区 | Alt+Shift+N |
 | 检查完整快捷键 | [whkdrc](templates/komorebi/whkdrc) |
 
-横纵三指手势由触控板桥交给 Komorebi，使用原生窗口移动和 DWM 合成。Alt+Tab 选中同一 Scrolling 工作区的屏外窗口时，视口会滑过去。选中其他工作区的窗口时，会进入它原来的工作区并聚焦对应窗口。安装程序会停用 Windows 的原生三指和四指滑动。
+横纵三指手势由触控板桥交给 Komorebi，使用原生窗口移动和 DWM 合成。Alt+Tab 选中同一 Scrolling 工作区的屏外窗口时，视口会滑过去。选中其他工作区的窗口时，会进入它原来的工作区并聚焦对应窗口。安装程序恢复已验证的 Windows 高级手势映射，三指的四个原生滑动方向设为无，交由 Komorebi 处理。
 
 ## 检查与恢复
 

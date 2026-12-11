@@ -1,6 +1,18 @@
 {
-  "ThreeFingerSlideEnabled": 0,
-  "FourFingerSlideEnabled": 0,
-  "ThreeFingerTapEnabled": 3,
-  "FourFingerTapEnabled": 0
+  "ThreeFingerTapEnabled": 65535,
+  "FourFingerDown": 1,
+  "FourFingerSlideEnabled": 65535,
+  "FourFingerUp": 2,
+  "FourFingerLeft": 65535,
+  "FourFingerRight": 65535,
+  "FourFingerDownKeyParams": 4259857,
+  "FourFingerTapEnabled": 3,
+  "ThreeFingerSlideEnabled": 65535,
+  "FourFingerUpKeyParams": 4456465,
+  "ThreeFingerUp": 0,
+  "ThreeFingerLeft": 0,
+  "ThreeFingerDown": 0,
+  "ThreeFingerRight": 0,
+  "FourFingerLeftKeyParams": 4259858,
+  "FourFingerRightKeyParams": 4456466
 }

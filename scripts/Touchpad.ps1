@@ -13,8 +13,10 @@ function Get-PortableTouchpadSettings {
 function Set-PortableTouchpadSettings {
     param([System.Collections.IDictionary] $Values)
     if (!(Test-Path -LiteralPath $portableTouchpadKey)) { $null = New-Item -Path $portableTouchpadKey }
-    foreach ($name in $Values.Keys) {
-        if ($name -notmatch '^(Three|Four)Finger(Slide|Tap)Enabled$') { throw "Unexpected touchpad setting $name." }
+    foreach ($name in ($Values.Keys | Sort-Object { [int]($_ -like '*SlideEnabled') })) {
+        if ($name -notmatch '^(Three|Four)Finger(SlideEnabled|TapEnabled|(Up|Down|Left|Right)(KeyParams)?|TapKeyParams)$') {
+            throw "Unexpected touchpad setting $name."
+        }
         $value = $Values[$name]
         if ($null -eq $value) {
             Remove-ItemProperty -LiteralPath $portableTouchpadKey -Name $name -ErrorAction SilentlyContinue
