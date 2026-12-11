@@ -1,5 +1,6 @@
 use std::process::Command;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use color_eyre::eyre;
 use color_eyre::eyre::OptionExt;
@@ -28,8 +29,8 @@ use crate::splash::mdm_enrollment;
 use crate::stackbar_manager;
 use crate::state::State;
 use crate::transparency_manager;
-use crate::window::RuleDebug;
 use crate::window::should_act;
+use crate::window::{InitialPlacement, RuleDebug};
 use crate::window_manager::WindowManager;
 use crate::window_manager_event::WindowManagerEvent;
 use crate::windows_api::WindowsApi;
@@ -73,6 +74,54 @@ fn reveal_current_scrolling_selection(
         && workspace.monocle_container.is_none()
         && workspace.maximized_window.is_none()
         && workspace.container_idx_for_window(hwnd).is_some()
+}
+
+/// Rescue a foreground window already managed by the current Scrolling workspace.
+fn offscreen_scrolling_focus_event(
+    event: WindowManagerEvent,
+    workspace: &Workspace,
+    foreground: Option<isize>,
+) -> Option<WindowManagerEvent> {
+    let (winevent, window) = match event {
+        WindowManagerEvent::FocusChange(
+            winevent @ (WinEvent::SystemForeground | WinEvent::ObjectFocus),
+            window,
+        )
+        | WindowManagerEvent::Show(winevent, window)
+        | WindowManagerEvent::Uncloak(winevent, window) => (winevent, window),
+        _ => return None,
+    };
+
+    if !reveal_current_scrolling_selection(workspace, window.hwnd, foreground) {
+        return None;
+    }
+
+    let front = workspace
+        .container_for_window(window.hwnd)?
+        .focused_window()?;
+    workspace
+        .scrolling_lefts()
+        .iter()
+        .any(|&(hwnd, _, on_screen)| hwnd == front.hwnd && !on_screen)
+        .then_some(WindowManagerEvent::FocusChange(winevent, window))
+}
+
+fn should_retry_scrolling_foreground(
+    event: WindowManagerEvent,
+    workspace: &Workspace,
+    foreground: Option<isize>,
+) -> bool {
+    matches!(
+        event,
+        WindowManagerEvent::FocusChange(WinEvent::SystemForeground, _)
+    ) && foreground != Some(event.hwnd())
+        && offscreen_scrolling_focus_event(event, workspace, Some(event.hwnd())).is_some()
+}
+
+struct ScrollingForegroundRetry {
+    event: WindowManagerEvent,
+    workspace: (usize, usize),
+    timer: crossbeam_channel::Receiver<Instant>,
 }
 
 /// After a managed window is destroyed, Windows may promote no successor, leaving
@@ -160,18 +209,73 @@ pub fn listen_for_events(wm: Arc<Mutex<WindowManager>>) {
 
     std::thread::spawn(move || {
         tracing::info!("listening");
+        let mut pending: Option<ScrollingForegroundRetry> = None;
         loop {
-            if let Ok(event) = receiver.recv() {
-                let mut guard = wm.lock();
-                match guard.process_event(event) {
-                    Ok(()) => {}
-                    Err(error) => {
-                        if cfg!(debug_assertions) {
-                            tracing::error!("{:?}", error)
-                        } else {
-                            tracing::error!("{}", error)
-                        }
-                    }
+            let timer = pending
+                .as_ref()
+                .map_or_else(crossbeam_channel::never, |retry| retry.timer.clone());
+            let (event, retry_workspace) = crossbeam_channel::select_biased! {
+                recv(timer) -> _ => {
+                    let Some(retry) = pending.take() else { continue };
+                    (retry.event, Some(retry.workspace))
+                }
+                recv(receiver) -> event => {
+                    let Ok(event) = event else { break };
+                    (event, None)
+                }
+            };
+
+            let mut guard = wm.lock();
+            let workspace_key = guard
+                .focused_workspace_idx()
+                .ok()
+                .map(|workspace| (guard.focused_monitor_idx(), workspace));
+            if let Some(expected_workspace) = retry_workspace {
+                if workspace_key != Some(expected_workspace)
+                    || guard.switcher_active
+                    || WindowsApi::alt_is_down()
+                    || !guard.focused_workspace().is_ok_and(|workspace| {
+                        offscreen_scrolling_focus_event(
+                            event,
+                            workspace,
+                            WindowsApi::foreground_window().ok(),
+                        )
+                        .is_some()
+                    })
+                {
+                    continue;
+                }
+            } else if matches!(
+                event,
+                WindowManagerEvent::FocusChange(WinEvent::SystemForeground, _)
+            ) {
+                // Some activations notify the hook before GetForegroundWindow changes.
+                // Keep only the most recent pending activation and check it once.
+                pending = workspace_key
+                    .filter(|_| {
+                        !guard.is_paused && !guard.switcher_active && !WindowsApi::alt_is_down()
+                    })
+                    .filter(|_| {
+                        guard.focused_workspace().is_ok_and(|workspace| {
+                            should_retry_scrolling_foreground(
+                                event,
+                                workspace,
+                                WindowsApi::foreground_window().ok(),
+                            )
+                        })
+                    })
+                    .map(|workspace| ScrollingForegroundRetry {
+                        event,
+                        workspace,
+                        timer: crossbeam_channel::after(Duration::from_millis(32)),
+                    });
+            }
+
+            if let Err(error) = guard.process_event(event) {
+                if cfg!(debug_assertions) {
+                    tracing::error!("{:?}", error)
+                } else {
+                    tracing::error!("{}", error)
                 }
             }
         }
@@ -203,7 +307,7 @@ impl WindowManager {
 
     #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
     #[tracing::instrument(skip(self, event), fields(event = event.title(), winevent = event.winevent(), hwnd = event.hwnd()))]
-    pub fn process_event(&mut self, event: WindowManagerEvent) -> eyre::Result<()> {
+    pub fn process_event(&mut self, mut event: WindowManagerEvent) -> eyre::Result<()> {
         if matches!(
             event,
             WindowManagerEvent::Destroy(_, _) | WindowManagerEvent::Unmanage(_)
@@ -323,10 +427,37 @@ impl WindowManager {
             return Ok(());
         }
 
+        if !switcher_selected
+            && !self.switcher_active
+            && matches!(
+                event,
+                WindowManagerEvent::FocusChange(..)
+                    | WindowManagerEvent::Show(..)
+                    | WindowManagerEvent::Uncloak(..)
+            )
+            && let Some(focus_event) = self.focused_workspace().ok().and_then(|workspace| {
+                offscreen_scrolling_focus_event(
+                    event,
+                    workspace,
+                    WindowsApi::foreground_window().ok(),
+                )
+            })
+            && !WindowsApi::alt_is_down()
+            && !event.window().is_miminized()
+            && !crate::animation::transition::is_passive_departure(hwnd)
+            && !crate::animation::transition::is_exiting(hwnd)
+        {
+            // An already managed tile can be parked or cloaked. Use its workspace
+            // membership instead of checking whether it qualifies as a new window.
+            event = focus_event;
+            scroll_current_workspace = true;
+        }
+
         let mut rule_debug = RuleDebug::default();
 
-        let should_manage =
-            switcher_selected || event.window().should_manage(Some(event), &mut rule_debug)?;
+        let should_manage = switcher_selected
+            || scroll_current_workspace
+            || event.window().should_manage(Some(event), &mut rule_debug)?;
 
         if should_manage && !switcher_selected && self.workspace_pan_event(event)? {
             return Ok(());
@@ -796,6 +927,11 @@ impl WindowManager {
                         && (!window.is_miminized()
                             || matches!(event, WindowManagerEvent::Manage(_)))
                     {
+                        let first_placement =
+                            !matches!(
+                                event,
+                                WindowManagerEvent::Show(WinEvent::SystemMinimizeEnd, _)
+                            ) && self.minimized_window_origin(window.hwnd).is_none();
                         let behaviour = self.window_management_behaviour(
                             focused_monitor_idx,
                             focused_workspace_idx,
@@ -857,6 +993,8 @@ impl WindowManager {
                                     workspace.floating_windows_mut().push_back(window);
                                     workspace.layer = WorkspaceLayer::Floating;
                                     if center_spawned_floats {
+                                        let _placement = first_placement
+                                            .then(|| InitialPlacement::begin(window));
                                         let mut floating_window = window;
                                         floating_window.center(
                                             &workspace.globals.work_area,
@@ -865,6 +1003,11 @@ impl WindowManager {
                                     }
                                     self.update_focused_workspace(false, false)?;
                                 } else {
+                                    let _placement = (first_placement
+                                        && workspace.tile
+                                        && workspace.monocle_container.is_none()
+                                        && workspace.maximized_window.is_none())
+                                    .then(|| InitialPlacement::begin(window));
                                     match behaviour.current_behaviour {
                                         WindowContainerBehaviour::Create => {
                                             workspace.new_container_for_window(window);
@@ -1389,12 +1532,16 @@ impl WindowManager {
 #[cfg(test)]
 mod switcher_workspace_tests {
     use super::confirmed_switch_selection;
+    use super::offscreen_scrolling_focus_event;
     use super::reveal_current_scrolling_selection;
+    use super::should_retry_scrolling_foreground;
     use crate::DefaultLayout;
     use crate::Layout;
     use crate::Rect;
     use crate::Window;
     use crate::container::Container;
+    use crate::window_manager_event::WindowManagerEvent;
+    use crate::winevent::WinEvent;
     use crate::workspace::{Workspace, WorkspaceLayer};
 
     #[test]
@@ -1466,20 +1613,99 @@ mod switcher_workspace_tests {
         workspace.focus_container(0);
         workspace.layout_scrolling(&area, 0);
         assert!(!workspace.scrolling_lefts()[3].2);
-        assert!(!reveal_current_scrolling_selection(&workspace, foreground, Some(2)));
-        assert!(reveal_current_scrolling_selection(&workspace, foreground, Some(foreground)));
+        assert!(!reveal_current_scrolling_selection(
+            &workspace,
+            foreground,
+            Some(2)
+        ));
+        assert!(reveal_current_scrolling_selection(
+            &workspace,
+            foreground,
+            Some(foreground)
+        ));
 
         workspace.focus_container_by_window(foreground).unwrap();
         workspace.layout_scrolling(&area, 0);
 
         assert_eq!(workspace.focused_container_idx(), 3);
         assert_eq!(
-            workspace.scrolling_lefts().into_iter().filter(|tile| tile.2).map(|tile| tile.0)
+            workspace
+                .scrolling_lefts()
+                .into_iter()
+                .filter(|tile| tile.2)
+                .map(|tile| tile.0)
                 .collect::<Vec<_>>(),
             [3, 4]
         );
         workspace.tile = false;
-        assert!(!reveal_current_scrolling_selection(&workspace, foreground, Some(foreground)));
+        assert!(!reveal_current_scrolling_selection(
+            &workspace,
+            foreground,
+            Some(foreground)
+        ));
+    }
+
+    #[test]
+    fn an_external_activation_reveals_an_existing_offscreen_tile() {
+        let area = Rect {
+            left: 0,
+            top: 0,
+            right: 1200,
+            bottom: 800,
+        };
+        let mut workspace = Workspace {
+            layout: Layout::Default(DefaultLayout::Scrolling),
+            ..Workspace::default()
+        };
+        workspace.set_scrolling_columns(2);
+        for hwnd in 1..=4 {
+            let mut container = Container::default();
+            container.add_window(Window::from(hwnd));
+            workspace.insert_container_at_idx(workspace.containers().len(), container);
+        }
+        workspace.focus_container(0);
+        workspace.layout_scrolling(&area, 0);
+
+        let target = Window::from(4);
+        for event in [
+            WindowManagerEvent::FocusChange(WinEvent::SystemForeground, target),
+            WindowManagerEvent::Show(WinEvent::ObjectShow, target),
+            WindowManagerEvent::Uncloak(WinEvent::ObjectUncloaked, target),
+        ] {
+            assert!(offscreen_scrolling_focus_event(event, &workspace, Some(1)).is_none());
+            assert!(matches!(
+                offscreen_scrolling_focus_event(event, &workspace, Some(4)),
+                Some(WindowManagerEvent::FocusChange(_, window)) if window.hwnd == 4
+            ));
+        }
+
+        let activation = WindowManagerEvent::FocusChange(WinEvent::SystemForeground, target);
+        assert!(should_retry_scrolling_foreground(
+            activation,
+            &workspace,
+            Some(1)
+        ));
+        assert!(!should_retry_scrolling_foreground(
+            activation,
+            &workspace,
+            Some(4)
+        ));
+        let background_show = WindowManagerEvent::Show(WinEvent::ObjectShow, target);
+        assert!(!should_retry_scrolling_foreground(
+            background_show,
+            &workspace,
+            Some(1)
+        ));
+
+        let unrelated = WindowManagerEvent::Show(WinEvent::ObjectShow, Window::from(99));
+        assert!(offscreen_scrolling_focus_event(unrelated, &workspace, Some(99)).is_none());
+
+        workspace.focus_container_by_window(target.hwnd).unwrap();
+        workspace.layout_scrolling(&area, 0);
+        assert_eq!(workspace.focused_container_idx(), 3);
+        assert!(workspace.scrolling_lefts()[3].2);
+        let repeated = WindowManagerEvent::Show(WinEvent::ObjectShow, target);
+        assert!(offscreen_scrolling_focus_event(repeated, &workspace, Some(4)).is_none());
     }
 
     #[test]

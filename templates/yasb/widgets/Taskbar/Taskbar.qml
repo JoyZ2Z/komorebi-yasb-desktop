@@ -216,7 +216,12 @@ Item {
         return activeWorkspace && workspaceModel.monitorIndex >= 0
             ? workspaceModel.monitorIndex + ":" + activeWorkspace.index : ""
     }
+    readonly property string tiledWorkspaceKey: {
+        return tiledWorkspace && tiledWorkspaceModel.monitorIndex >= 0
+            ? tiledWorkspaceModel.monitorIndex + ":" + tiledWorkspace.index : ""
+    }
     property string presentedWorkspace: ""
+    property var presentedViewportHwnds: new Set()
     property string renderedWorkspace: ""
     property var buttons: []
     property var rightKeys: []
@@ -328,7 +333,36 @@ Item {
         }
         rightKeys = right.map(button => button.key)
         buttons = orderScrollingButtons(opened, freshWorkspace).concat(right)
+        refreshPresentedViewport()
     }
+
+    function refreshPresentedViewport() {
+        if (workspaceKey !== presentedWorkspace)
+            return
+        presentedViewportHwnds = scrolling && tiledWorkspaceKey === presentedWorkspace
+            ? viewportHwnds : new Set()
+    }
+
+    function presentWorkspaceIfReady() {
+        if (!ready || draggedKey !== "" || workspaceKey === "" || workspaceKey === presentedWorkspace
+            || tiledWorkspaceKey !== workspaceKey)
+            return
+
+        const pending = new Set(activeWorkspaceWindows)
+        let focused = pending.size === 0
+        for (const button of availableButtons) {
+            for (const window of button.windows) {
+                if (!window.minimized && pending.delete(window.hwnd))
+                    focused = focused || window.active
+            }
+        }
+        if (pending.size > 0 || !focused)
+            return
+
+        windowUpdate.stop()
+        presentButtons()
+    }
+
     readonly property bool showGroupDivider: dividerAnchor !== null && buttons.length > 0 && draggedKey === ""
 
     readonly property var buttonsByKey: {
@@ -558,17 +592,24 @@ Item {
     }
 
     onAvailableButtonsChanged: {
-        if (ready && !windowUpdate.running)
+        if (!ready)
+            return
+        if (!windowUpdate.running)
             windowUpdate.start()
+        Qt.callLater(taskbar.presentWorkspaceIfReady)
     }
     onColumnOrderChanged: {
         if (scrolling && ready && !windowUpdate.running)
             windowUpdate.start()
     }
     onWorkspaceKeyChanged: {
-        if (ready && workspaceKey !== "")
+        if (ready && workspaceKey !== "") {
             windowUpdate.restart()
+            Qt.callLater(taskbar.presentWorkspaceIfReady)
+        }
     }
+    onTiledWorkspaceKeyChanged: Qt.callLater(taskbar.presentWorkspaceIfReady)
+    onViewportHwndsChanged: Qt.callLater(taskbar.refreshPresentedViewport)
     onButtonsChanged: sync()
     Component.onCompleted: {
         presentButtons()
@@ -610,7 +651,7 @@ Item {
         trackViewport: true
     }
 
-    // Wait for the old windows to cloak and the new windows to publish their state before showing the result.
+    // Fallback for workspace transitions without complete native window metadata; otherwise publish as soon as ready.
     Timer {
         id: windowUpdate
         interval: 180
@@ -1015,37 +1056,47 @@ Item {
         }
 
         Rectangle {
-            id: viewportLine
-            objectName: "scrollingViewportIndicator"
+            id: viewportFrame
+            objectName: "scrollingViewportHighlight"
 
+            readonly property var keys: {
+                const visibleKeys = new Set()
+                if (taskbar.vertical || taskbar.draggedKey !== "")
+                    return visibleKeys
+
+                for (const entry of taskbar.buttons) {
+                    if (entry.windows.some(window => !window.minimized && taskbar.presentedViewportHwnds.has(window.hwnd)))
+                        visibleKeys.add(entry.key)
+                }
+                return visibleKeys
+            }
             readonly property rect span: {
-                if (!taskbar.scrolling || taskbar.vertical || !taskbar.viewportHwnds.size)
-                    return Qt.rect(0, 0, 0, 0)
-
-                const tickWidth = Math.min(16, taskbar.settings.iconSize)
-                const inset = taskbar.settings.buttonPadding + (taskbar.settings.iconSize - tickWidth) / 2
+                const iconCenter = taskbar.settings.buttonPadding + taskbar.settings.iconSize / 2
                 let first = Infinity
                 let last = -Infinity
-                for (const entry of taskbar.buttons) {
-                    const offset = taskbar.offsets[entry.key]
-                    if (offset === undefined || !entry.windows.some(window =>
-                        !window.minimized && taskbar.viewportHwnds.has(window.hwnd)))
+                for (const key of keys) {
+                    const offset = taskbar.offsets[key]
+                    const length = taskbar.lengths[key] ?? 0
+                    if (offset === undefined || length <= 0)
                         continue
-                    first = Math.min(first, offset + inset)
-                    last = Math.max(last, offset + inset + tickWidth)
+                    const size = Math.min(taskbar.settings.iconSize + 8, length, strip.height)
+                    first = Math.min(first, offset + iconCenter - size / 2)
+                    last = Math.max(last, offset + iconCenter + size / 2)
                 }
-                return last > first ? Qt.rect(first, 0, last - first, 2) : Qt.rect(0, 0, 0, 0)
+                return last > first ? Qt.rect(first, 0, last - first, 0) : Qt.rect(0, 0, 0, 0)
             }
 
             visible: span.width > 0
             x: span.x
-            anchors.bottom: parent.bottom
-            anchors.bottomMargin: 1
+            anchors.verticalCenter: parent.verticalCenter
             width: span.width
-            height: 2
-            radius: 1
-            z: 1
-            color: taskbar.theme.colors.accent
+            height: Math.min(taskbar.settings.iconSize + 8,
+                             taskbar.settings.iconSize + 2 * taskbar.settings.buttonPadding, parent.height)
+            radius: taskbar.settings.buttonRadius
+            z: -1
+            color: taskbar.settings.selectedColor
+            border.width: 1
+            border.color: Qt.alpha(taskbar.settings.textColor, 0.4)
         }
 
         Repeater {
@@ -1194,7 +1245,8 @@ Item {
                     radius: taskbar.settings.buttonRadius
                     color: button.flashing ? "transparent"
                         : tap.pressed ? taskbar.settings.pressedColor
-                        : button.active ? taskbar.settings.selectedColor
+                        : button.active && !(viewportFrame.visible && viewportFrame.keys.has(button.key))
+                            ? taskbar.settings.selectedColor
                         : hover.hovered && taskbar.draggedKey === "" ? taskbar.settings.hoverColor : "transparent"
 
                     Behavior on color {

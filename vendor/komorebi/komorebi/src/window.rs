@@ -49,12 +49,13 @@ use serde::Deserialize;
 use serde::Serialize;
 use serde::Serializer;
 use serde::ser::SerializeStruct;
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::convert::TryFrom;
 use std::fmt::Display;
-use std::sync::Arc;
 use std::fmt::Formatter;
 use std::fmt::Write as _;
+use std::sync::Arc;
 use std::sync::atomic::AtomicI32;
 use std::sync::atomic::Ordering;
 use std::thread;
@@ -62,9 +63,77 @@ use std::time::Duration;
 use strum::Display;
 use strum::EnumString;
 use windows::Win32::Foundation::HWND;
+use windows::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute};
+use windows_core::BOOL;
 
 pub static MINIMUM_WIDTH: AtomicI32 = AtomicI32::new(0);
 pub static MINIMUM_HEIGHT: AtomicI32 = AtomicI32::new(0);
+
+thread_local! {
+    static INITIAL_PLACEMENT: Cell<Option<isize>> = const { Cell::new(None) };
+}
+
+/// Places one newly managed window directly and temporarily suppresses its DWM transitions
+/// through the first layout pass, including any restore from a maximized startup size.
+pub(crate) struct InitialPlacement {
+    window: Window,
+    previous: Option<isize>,
+    suppressed: bool,
+}
+
+impl InitialPlacement {
+    pub(crate) fn begin(window: Window) -> Self {
+        let previous = INITIAL_PLACEMENT.with(|target| target.replace(Some(window.hwnd)));
+        let suppressed =
+            previous != Some(window.hwnd) && Self::set_transitions_disabled(window, true);
+        Self {
+            window,
+            previous,
+            suppressed,
+        }
+    }
+
+    fn targets(hwnd: isize) -> bool {
+        INITIAL_PLACEMENT.with(|target| target.get() == Some(hwnd))
+    }
+
+    fn set_transitions_disabled(window: Window, disabled: bool) -> bool {
+        let value = BOOL::from(disabled);
+        // SAFETY: The attribute takes a pointer to a BOOL of the supplied size.
+        unsafe {
+            DwmSetWindowAttribute(
+                window.hwnd(),
+                DWMWA_TRANSITIONS_FORCEDISABLED,
+                std::ptr::addr_of!(value).cast(),
+                size_of::<BOOL>() as u32,
+            )
+        }
+        .is_ok()
+    }
+}
+
+impl Drop for InitialPlacement {
+    fn drop(&mut self) {
+        if self.suppressed {
+            Self::set_transitions_disabled(self.window, false);
+        }
+        INITIAL_PLACEMENT.with(|target| target.set(self.previous));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn initial_placement_targets_only_the_first_window_for_the_duration_of_the_layout() {
+    let window = Window::from(-10);
+    let neighbour = Window::from(-11);
+    assert!(!InitialPlacement::targets(window.hwnd));
+    {
+        let _placement = InitialPlacement::begin(window);
+        assert!(InitialPlacement::targets(window.hwnd));
+        assert!(!InitialPlacement::targets(neighbour.hwnd));
+    }
+    assert!(!InitialPlacement::targets(window.hwnd));
+}
 
 #[derive(Debug, Default, Clone, Copy, Deserialize, PartialEq)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
@@ -212,7 +281,8 @@ impl RenderDispatcher for TransparencyRenderDispatcher {
         transparency_manager::apply(self.hwnd, &self.revision, false, || {
             WindowsApi::set_transparent(
                 self.hwnd,
-                self.start_opacity.lerp(self.target_opacity, progress, self.style),
+                self.start_opacity
+                    .lerp(self.target_opacity, progress, self.style),
             )
         })
     }
@@ -448,13 +518,15 @@ impl Window {
 
         // a command that resizes windows puts them where they go at once: one that is on its
         // way somewhere is stopped where it is, first
-        if live_resize::is_in_place() {
+        let initial_placement = InitialPlacement::targets(self.hwnd);
+        if initial_placement || live_resize::is_in_place() {
             let key = new_animation_key(NativeDispatcher::PREFIX, self.hwnd.to_string());
             if ANIMATION_MANAGER.lock().in_progress(&key) {
                 AnimationEngine::cancel(&key);
             }
 
-            return WindowsApi::position_window(self.hwnd, layout, top, true);
+            // Commit the first rectangle before ending the DWM transition override.
+            return WindowsApi::position_window(self.hwnd, layout, top, !initial_placement);
         }
 
         let animation_enabled = ANIMATION_ENABLED_PER_ANIMATION.lock();
