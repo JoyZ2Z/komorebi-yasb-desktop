@@ -1,0 +1,108 @@
+.shell pwsh
+
+# Reload whkd configuration
+# alt + o                 : taskkill /f /im whkd.exe && start /b whkd # if shell is cmd
+alt + o : $sid = [Diagnostics.Process]::GetCurrentProcess().SessionId; $keys = @(Get-Process whkd -ErrorAction SilentlyContinue | Where-Object SessionId -eq $sid); if ($keys.Count -ne 1) { return }; Stop-Process -InputObject $keys[0] -ErrorAction Stop; Start-Process '@@BIN@@/whkd.exe' -ArgumentList ('--config=' + [char]34 + '@@KOMO_PROFILE@@/whkdrc' + [char]34) -WindowStyle Hidden
+alt + shift + o         : & '@@BIN@@/komorebic-no-console.exe' replace-configuration '@@KOMO_PROFILE@@/komorebi.json'
+
+alt + i                 : & '@@BIN@@/komorebic-no-console.exe' toggle-shortcuts
+
+# App shortcuts - these require shell to be pwsh / powershell
+# The apps will be focused if open, or launched if not open
+# alt + f                 : if ($wshell.AppActivate('Firefox') -eq $False) { start firefox }
+# alt + b                 : if ($wshell.AppActivate('Chrome') -eq $False) { start chrome }
+
+alt + q                 : & '@@BIN@@/komorebic-no-console.exe' close
+alt + m                 : & '@@BIN@@/komorebic-no-console.exe' minimize
+
+# Focus windows
+alt + a                 : & '@@RUNTIME@@/FocusScrollingColumn.ps1' -Direction left
+alt + s                 : & '@@BIN@@/komorebic-no-console.exe' focus down
+alt + w                 : & '@@BIN@@/komorebic-no-console.exe' focus up
+alt + d                 : & '@@RUNTIME@@/FocusScrollingColumn.ps1' -Direction right
+alt + shift + oem_4     : & '@@BIN@@/komorebic-no-console.exe' cycle-focus previous # oem_4 is [
+alt + shift + oem_6     : & '@@BIN@@/komorebic-no-console.exe' cycle-focus next # oem_6 is ]
+
+# Move windows
+alt + shift + a         : & '@@BIN@@/komorebic-no-console.exe' move left
+alt + shift + s         : & '@@BIN@@/komorebic-no-console.exe' move down
+alt + shift + w         : & '@@BIN@@/komorebic-no-console.exe' move up
+alt + shift + d         : & '@@BIN@@/komorebic-no-console.exe' move right
+alt + shift + return    : & '@@BIN@@/komorebic-no-console.exe' promote
+
+# Stack windows
+alt + left              : & '@@BIN@@/komorebic-no-console.exe' stack left
+alt + down              : & '@@BIN@@/komorebic-no-console.exe' stack down
+alt + up                : & '@@BIN@@/komorebic-no-console.exe' stack up
+alt + right             : & '@@BIN@@/komorebic-no-console.exe' stack right
+alt + oem_1             : & '@@BIN@@/komorebic-no-console.exe' unstack # oem_1 is ;
+alt + oem_4             : & '@@BIN@@/komorebic-no-console.exe' cycle-stack previous # oem_4 is [
+alt + oem_6             : & '@@BIN@@/komorebic-no-console.exe' cycle-stack next # oem_6 is ]
+
+# Resize
+alt + oem_plus          : & '@@BIN@@/komorebic-no-console.exe' resize-axis horizontal increase
+alt + oem_minus         : & '@@BIN@@/komorebic-no-console.exe' resize-axis horizontal decrease
+alt + shift + oem_plus  : & '@@BIN@@/komorebic-no-console.exe' resize-axis vertical increase
+alt + shift + oem_minus : & '@@BIN@@/komorebic-no-console.exe' resize-axis vertical decrease
+
+# Manipulate windows
+alt + t                 : & '@@RUNTIME@@/bin/komorebi-remember-float.exe'
+alt + shift + t         : & '@@BIN@@/komorebic-no-console.exe' toggle-float
+alt + ctrl + t          : & '@@BIN@@/komorebic-no-console.exe' toggle-workspace-float-override
+alt + shift + f         : & '@@BIN@@/komorebic-no-console.exe' toggle-monocle
+
+# Window manager options
+alt + shift + r         : & '@@BIN@@/komorebic-no-console.exe' retile
+alt + p                 : & '@@BIN@@/komorebic-no-console.exe' toggle-pause
+
+# Layouts
+alt + x                 : & '@@BIN@@/komorebic-no-console.exe' flip-layout horizontal
+alt + y                 : & '@@BIN@@/komorebic-no-console.exe' flip-layout vertical
+
+# Workspaces
+alt + n                 : & '@@RUNTIME@@/bin/komorebi-empty-workspace.exe' focus
+alt + shift + n         : & '@@RUNTIME@@/bin/komorebi-empty-workspace.exe' move
+alt + ctrl + w          : & '@@BIN@@/komorebic-no-console.exe' cycle-workspace previous
+alt + ctrl + s          : & '@@BIN@@/komorebic-no-console.exe' cycle-workspace next
+alt + ctrl + shift + a  : & '@@BIN@@/komorebic-no-console.exe' cycle-move-to-workspace previous
+alt + ctrl + shift + d  : & '@@BIN@@/komorebic-no-console.exe' cycle-move-to-workspace next
+
+alt + 1                 : & '@@BIN@@/komorebic-no-console.exe' focus-workspace 0
+alt + 2                 : & '@@BIN@@/komorebic-no-console.exe' focus-workspace 1
+alt + 3                 : & '@@BIN@@/komorebic-no-console.exe' focus-workspace 2
+alt + 4                 : & '@@BIN@@/komorebic-no-console.exe' focus-workspace 3
+alt + 5                 : & '@@BIN@@/komorebic-no-console.exe' focus-workspace 4
+alt + 6                 : & '@@BIN@@/komorebic-no-console.exe' focus-workspace 5
+alt + 7                 : & '@@BIN@@/komorebic-no-console.exe' focus-workspace 6
+alt + 8                 : & '@@BIN@@/komorebic-no-console.exe' focus-workspace 7
+
+# Move windows across workspaces
+alt + shift + 1         : & '@@BIN@@/komorebic-no-console.exe' move-to-workspace 0
+alt + shift + 2         : & '@@BIN@@/komorebic-no-console.exe' move-to-workspace 1
+alt + shift + 3         : & '@@BIN@@/komorebic-no-console.exe' move-to-workspace 2
+alt + shift + 4         : & '@@BIN@@/komorebic-no-console.exe' move-to-workspace 3
+alt + shift + 5         : & '@@BIN@@/komorebic-no-console.exe' move-to-workspace 4
+alt + shift + 6         : & '@@BIN@@/komorebic-no-console.exe' move-to-workspace 5
+alt + shift + 7         : & '@@BIN@@/komorebic-no-console.exe' move-to-workspace 6
+alt + shift + 8         : & '@@BIN@@/komorebic-no-console.exe' move-to-workspace 7
+
+# Scrolling: Niri-style focus and move aliases. WASD remains available.
+alt + h                 : & '@@RUNTIME@@/FocusScrollingColumn.ps1' -Direction left
+alt + j                 : & '@@BIN@@/komorebic-no-console.exe' focus down
+alt + k                 : & '@@BIN@@/komorebic-no-console.exe' focus up
+alt + l                 : & '@@RUNTIME@@/FocusScrollingColumn.ps1' -Direction right
+alt + shift + h         : & '@@BIN@@/komorebic-no-console.exe' move left
+alt + shift + j         : & '@@BIN@@/komorebic-no-console.exe' move down
+alt + shift + k         : & '@@BIN@@/komorebic-no-console.exe' move up
+alt + shift + l         : & '@@BIN@@/komorebic-no-console.exe' move right
+
+# Pan, column size, and column-local window organization
+alt + ctrl + left       : & '@@BIN@@/komorebic-no-console.exe' pan left
+alt + ctrl + right      : & '@@BIN@@/komorebic-no-console.exe' pan right
+alt + c                 : & '@@BIN@@/komorebic-no-console.exe' center-focus
+alt + f                 : & '@@BIN@@/komorebic-no-console.exe' scrolling-layout-full-width
+alt + shift + c         : & '@@BIN@@/komorebic-no-console.exe' expand
+alt + shift + left      : & '@@BIN@@/komorebic-no-console.exe' consume left
+alt + shift + right     : & '@@BIN@@/komorebic-no-console.exe' consume right
+alt + g                 : & '@@BIN@@/komorebic-no-console.exe' toggle-column-stack
+alt + shift + g         : & '@@BIN@@/komorebic-no-console.exe' expel

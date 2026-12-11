@@ -1,0 +1,152 @@
+function Get-VerifiedDownload {
+    param([string] $Url, [string] $Destination, [string] $Sha256)
+    $temp = "$Destination.partial"
+    Invoke-WebRequest -Uri $Url -OutFile $temp -TimeoutSec 300 -ErrorAction Stop
+    if ($Sha256 -and (Get-FileHash -LiteralPath $temp).Hash -ne $Sha256) {
+        throw "SHA-256 mismatch for $Url"
+    }
+    Move-Item -LiteralPath $temp -Destination $Destination -Force
+}
+
+function Install-WinGetPackage {
+    param([string] $Id, [string[]] $Extra = @())
+    $winget = Get-Command winget.exe -ErrorAction Stop
+    & $winget.Source install --exact --id $Id --accept-source-agreements --accept-package-agreements @Extra
+    if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne -1978335189) {
+        throw "WinGet failed to install $Id (exit $LASTEXITCODE)."
+    }
+}
+
+function Use-Msvc {
+    $vswhere = Join-Path $env:ProgramFiles 'Microsoft Visual Studio/Installer/vswhere.exe'
+    $program32 = [Environment]::GetFolderPath('ProgramFilesX86')
+    if ($program32) { $vswhere = Join-Path $program32 'Microsoft Visual Studio/Installer/vswhere.exe' }
+    $install = $null
+    if (Test-Path -LiteralPath $vswhere) {
+        $install = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+    }
+    if (!$install) {
+        Write-Host 'Installing the MSVC C++ build tools and Windows SDK...'
+        Install-WinGetPackage Microsoft.VisualStudio.2022.BuildTools @('--override','--wait --passive --norestart --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended')
+        if (Test-Path -LiteralPath $vswhere) {
+            $install = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+        }
+    }
+    if (!$install) { throw 'MSVC x64 was not found after installer completion.' }
+    $vc = Get-ChildItem -LiteralPath (Join-Path $install 'VC/Tools/MSVC') -Directory |
+        Sort-Object { [version]$_.Name } -Descending |
+        Where-Object { Test-Path -LiteralPath "$($_.FullName)/bin/Hostx64/x64/link.exe" } |
+        Select-Object -First 1
+    $sdk = (Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows Kits\Installed Roots').KitsRoot10
+    $sdkLib = Get-ChildItem -LiteralPath "$sdk/Lib" -Directory |
+        Sort-Object { [version]$_.Name } -Descending |
+        Where-Object { (Test-Path "$($_.FullName)/ucrt/x64/ucrt.lib") -and (Test-Path "$($_.FullName)/um/x64/kernel32.lib") } |
+        Select-Object -First 1
+    if (!$vc -or !$sdkLib) { throw 'Add the MSVC x64 tools and a Windows SDK using Visual Studio Installer.' }
+    $tool = $vc.FullName
+    $sdkVersion = $sdkLib.Name
+    $env:Path = "$tool/bin/Hostx64/x64;$sdk/bin/$sdkVersion/x64;$env:Path"
+    $env:LIB = "$tool/lib/x64;$sdk/Lib/$sdkVersion/ucrt/x64;$sdk/Lib/$sdkVersion/um/x64"
+    $env:INCLUDE = "$tool/include;$sdk/Include/$sdkVersion/ucrt;$sdk/Include/$sdkVersion/um;$sdk/Include/$sdkVersion/shared"
+}
+
+function Build-Komorebi {
+    param([string] $Repo, [string] $Cache, [string] $Destination)
+    Use-Msvc
+    $rustup = (Get-Command rustup.exe -ErrorAction SilentlyContinue).Source
+    if (!$rustup) {
+        $rustup = Join-Path $env:USERPROFILE '.cargo/bin/rustup.exe'
+        if (!(Test-Path -LiteralPath $rustup)) { Install-WinGetPackage Rustlang.Rustup }
+    }
+    if (!(Test-Path -LiteralPath $rustup)) { throw 'Rustup was not found. Open a new shell and rerun setup.' }
+    $toolchain = '1.96.0-x86_64-pc-windows-msvc'
+    & $rustup toolchain install $toolchain --profile minimal
+    if ($LASTEXITCODE -ne 0) { throw 'Rust toolchain setup failed.' }
+    $cargo = Join-Path (Split-Path $rustup) cargo.exe
+    $target = Join-Path $Cache cargo
+    & $cargo "+$toolchain" build --locked --release --manifest-path "$Repo/vendor/komorebi/Cargo.toml" --target-dir $target -p komorebi -p komorebic -p komorebic-no-console --bins
+    if ($LASTEXITCODE -ne 0) { throw 'The Komorebi build failed.' }
+    foreach ($name in @('komorebi','komorebic','komorebic-no-console','komorebi-empty-workspace','komorebi-remember-float','komorebi-window-action')) {
+        Copy-Item -LiteralPath "$target/release/$name.exe" -Destination $Destination
+    }
+}
+
+function Install-Hotkeys {
+    param([string] $Cache, [string] $Destination)
+    $zip = Join-Path $Cache whkd.zip
+    Get-VerifiedDownload 'https://github.com/LGUG2Z/whkd/releases/download/v0.2.10/whkd-0.2.10-x86_64-pc-windows-msvc.zip' $zip '1c57d2132a27e288955ed5101125cdb3c9ceb902d72b872ddbb2d7f8ad77a58d'
+    Expand-Archive -LiteralPath $zip -DestinationPath "$Cache/whkd" -Force
+    $exe = Get-ChildItem -LiteralPath "$Cache/whkd" -Filter 'whkd.exe' -Recurse -File | Select-Object -First 1
+    if (!$exe) { throw 'No whkd.exe in the official archive.' }
+    Copy-Item -LiteralPath $exe.FullName -Destination $Destination
+}
+
+function Install-YasbRuntime {
+    param([string] $Cache, [string] $Destination, [string] $Msi, [string] $PythonExe)
+    if ($Msi) {
+        $msiPath = (Resolve-Path -LiteralPath $Msi).Path
+        if ((Get-FileHash -LiteralPath $msiPath).Hash -ne 'A867DBEA66508974F16EDC10636FEA8C2F7E6DD96C54BD2A87AD6341896B1119') {
+            throw 'The MSI does not match the verified YASB 6c57d5f0 installer.'
+        }
+        $adminTarget = Join-Path $Cache 'yasb-msi'
+        $null = New-Item -ItemType Directory -Path $adminTarget -Force
+        $null = Invoke-HiddenProgram "$env:WINDIR/System32/msiexec.exe" @('/a',$msiPath,'/qn',"TARGETDIR=$adminTarget") -TimeoutMs 180000
+        $yasb = Get-ChildItem -LiteralPath $adminTarget -Filter yasb.exe -Recurse -File | Select-Object -First 1
+        if (!$yasb) { throw 'The MSI did not contain yasb.exe.' }
+        Get-ChildItem -LiteralPath $yasb.DirectoryName -Force -Exclude '*.msi' | Copy-Item -Destination $Destination -Recurse
+    } else {
+        $sha = '6c57d5f04035bdf2ca7da714ce5ff43fac276882'
+        Get-VerifiedDownload "https://codeload.github.com/amnweb/yasb/zip/$sha" "$Cache/yasb-src.zip" 'BC8CDAEBFE00C8C8D66593124BF3E3B61BB21B7C6A7D1B78B8E367CD9CA6B8DF'
+        Expand-Archive -LiteralPath "$Cache/yasb-src.zip" -DestinationPath "$Cache/yasb-src" -Force
+        $source = Join-Path $Cache "yasb-src/yasb-$sha"
+        if (!$PythonExe) {
+            Get-VerifiedDownload 'https://api.nuget.org/v3-flatcontainer/python/3.15.0/python.3.15.0.nupkg' "$Cache/python.zip" '2F59399A704F1B7078606ECA622992021FA4521058E25FDD09E55F8533F2A12E'
+            Expand-Archive -LiteralPath "$Cache/python.zip" -DestinationPath "$Cache/python" -Force
+            $PythonExe = Join-Path $Cache 'python/tools/python.exe'
+        }
+        & $PythonExe -c 'import struct, sys; assert sys.version_info[:2] == (3, 15) and struct.calcsize("P") == 8'
+        if ($LASTEXITCODE -ne 0) { throw 'YASB needs Python 3.15 x64.' }
+        & $PythonExe -m venv "$Cache/yasb-venv"
+        if ($LASTEXITCODE -ne 0) { throw 'Could not create the YASB build environment.' }
+        $venvPython = Join-Path $Cache 'yasb-venv/Scripts/python.exe'
+        & $venvPython -m pip install --disable-pip-version-check --progress-bar off "$source[packaging]"
+        if ($LASTEXITCODE -ne 0) { throw 'Could not install the pinned YASB build dependencies.' }
+        $settings = Join-Path $source 'src/settings.py'
+        $settingsText = [IO.File]::ReadAllText($settings).Replace('RELEASE_CHANNEL = "stable"', 'RELEASE_CHANNEL = "dev-6c57d5f0"')
+        [IO.File]::WriteAllText($settings, $settingsText)
+        $outputDir = Join-Path $Cache ('yb-' + [guid]::NewGuid().ToString('n').Substring(0,6))
+        Push-Location "$source/src"
+        try {
+            & $venvPython build.py build_exe --build-exe $outputDir
+            if ($LASTEXITCODE -ne 0) { throw 'The YASB build failed.' }
+        } finally { Pop-Location }
+        Get-ChildItem -LiteralPath $outputDir -Force | Copy-Item -Destination $Destination -Recurse
+    }
+    if (!(Test-Path -LiteralPath "$Destination/yasb.exe")) { throw 'No YASB executable was staged.' }
+}
+
+function Get-DesktopFonts {
+    param([string] $Cache, [string] $Destination)
+    Get-VerifiedDownload 'https://github.com/ryanoasis/nerd-fonts/releases/download/v3.4.0/CascadiaCode.zip' "$Cache/CascadiaCode.zip"
+    Expand-Archive -LiteralPath "$Cache/CascadiaCode.zip" -DestinationPath "$Cache/CascadiaCode" -Force
+    foreach ($name in @('Regular','Bold')) {
+        $font = Get-ChildItem -LiteralPath "$Cache/CascadiaCode" -Filter "CaskaydiaCoveNerdFontPropo-$name.ttf" -Recurse -File | Select-Object -First 1
+        if (!$font) { throw "The official font archive does not contain $name." }
+        Copy-Item -LiteralPath $font.FullName -Destination $Destination
+    }
+}
+
+function Install-DesktopFonts {
+    param([string] $Source)
+    $fonts = Join-Path $env:LOCALAPPDATA 'Microsoft/Windows/Fonts'
+    $key = 'HKCU:\Software\Microsoft\Windows NT\CurrentVersion\Fonts'
+    $null = New-Item -ItemType Directory -Path $fonts -Force
+    if (!(Test-Path -LiteralPath $key)) { $null = New-Item -Path $key }
+    foreach ($name in @('Regular','Bold')) {
+        $file = "CaskaydiaCoveNerdFontPropo-$name.ttf"
+        $target = Join-Path $fonts $file
+        $value = "CaskaydiaCove Nerd Font Propo $name (TrueType)"
+        if (!(Test-Path -LiteralPath $target)) { Copy-Item -LiteralPath "$Source/$file" -Destination $target }
+        $null = New-ItemProperty -LiteralPath $key -Name $value -Value $target -PropertyType String -Force
+    }
+}

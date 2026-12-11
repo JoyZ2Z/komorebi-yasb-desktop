@@ -1,0 +1,34 @@
+# Isolated top-bar port for YASB 3.0.0 Dev (6c57d5f0).
+theme: cosmic
+update_check: false
+
+bars:
+  cosmic-top:
+    screens: ["*"]
+    layout: cosmic-top
+    edge: top
+    length: "100%"
+    thickness: 34
+    reserve_space: true
+    always_on_top: true
+    backdrop: true
+    animation:
+      type: none
+    widgets:
+      left:
+        - PowerMenu
+        - Clock
+        - PinnedApps
+        - KomoControl
+        - CosmicWorkspaces
+        - KomoLayout
+        - KomoStack
+        - Systray
+      center:
+        - Taskbar
+      right:
+        - Battery
+        - Cpu
+        - Memory
+        - Media
+        - QuickSettings

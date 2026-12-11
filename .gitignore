@@ -1,0 +1,8 @@
+/build/
+/packages/
+/out/
+*.msi
+*.exe
+*.lnk
+*.log
+todo.json

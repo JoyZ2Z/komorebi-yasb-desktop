@@ -1,0 +1,278 @@
+{
+  "$schema": "https://raw.githubusercontent.com/LGUG2Z/komorebi/72aa4c97ade72b802a008bdba4bf59cca04df665/schema.json",
+  "app_specific_configuration_path": "@@KOMO_PROFILE@@/applications.json",
+  "manage_rules": [
+    [
+      {
+        "kind": "Exe",
+        "id": "lx-music-desktop.exe",
+        "matching_strategy": "Equals"
+      },
+      {
+        "kind": "Class",
+        "id": "Chrome_WidgetWin_1",
+        "matching_strategy": "Equals"
+      },
+      {
+        "kind": "Title",
+        "id": "User api",
+        "matching_strategy": "DoesNotEqual"
+      }
+    ],
+    [
+      {
+        "kind": "Exe",
+        "id": "Weixin.exe",
+        "matching_strategy": "Equals"
+      },
+      {
+        "kind": "Class",
+        "id": "Qt51514QWindowIcon",
+        "matching_strategy": "Equals"
+      },
+      {
+        "kind": "Title",
+        "id": "微信",
+        "matching_strategy": "Equals"
+      }
+    ]
+  ],
+  "ignore_rules": [
+    {
+      "kind": "Exe",
+      "id": "SLDWORKS.exe",
+      "matching_strategy": "Equals"
+    },
+    [
+      {
+        "kind": "Exe",
+        "id": "Weixin.exe",
+        "matching_strategy": "Equals"
+      },
+      {
+        "kind": "Class",
+        "id": "Qt51514QWindowIcon",
+        "matching_strategy": "Equals"
+      },
+      {
+        "kind": "Title",
+        "id": "Weixin",
+        "matching_strategy": "Equals"
+      }
+    ],
+    [
+      {
+        "kind": "Exe",
+        "id": "AutoHotkey64.exe",
+        "matching_strategy": "Equals"
+      },
+      {
+        "kind": "Class",
+        "id": "AutoHotkey",
+        "matching_strategy": "Equals"
+      }
+    ]
+  ],
+  "tray_and_multi_window_applications": [
+    [
+      {
+        "kind": "Exe",
+        "id": "Weixin.exe",
+        "matching_strategy": "Equals"
+      },
+      {
+        "kind": "Class",
+        "id": "Qt51514QWindowIcon",
+        "matching_strategy": "Equals"
+      },
+      {
+        "kind": "Title",
+        "id": "微信",
+        "matching_strategy": "Equals"
+      }
+    ]
+  ],
+  "float_rule_placement": "Center",
+  "floating_applications": [
+    [
+      {"kind":"Exe","id":"WorkBuddy.exe","matching_strategy":"DoesNotEqual"},
+      {"kind":"Exe","id":"msedge.exe","matching_strategy":"DoesNotEqual"},
+      {"kind":"Exe","id":"Code.exe","matching_strategy":"DoesNotEqual"},
+      {"kind":"Exe","id":"WindowsTerminal.exe","matching_strategy":"DoesNotEqual"},
+      {"kind":"Exe","id":"conhost.exe","matching_strategy":"DoesNotEqual"},
+      {"kind":"Exe","id":"OpenConsole.exe","matching_strategy":"DoesNotEqual"},
+      {"kind":"Exe","id":"pwsh.exe","matching_strategy":"DoesNotEqual"},
+      {"kind":"Exe","id":"powershell.exe","matching_strategy":"DoesNotEqual"},
+      {"kind":"Exe","id":"powershell_ise.exe","matching_strategy":"DoesNotEqual"},
+      {"kind":"Exe","id":"cmd.exe","matching_strategy":"DoesNotEqual"},
+      {"kind":"Exe","id":"mintty.exe","matching_strategy":"DoesNotEqual"},
+      {"kind":"Exe","id":"steam.exe","matching_strategy":"DoesNotEqual"},
+      {"kind":"Exe","id":"Steam.exe","matching_strategy":"DoesNotEqual"},
+      {"kind":"Exe","id":"steamwebhelper.exe","matching_strategy":"DoesNotEqual"},
+      {"kind":"Exe","id":"POWERPNT.EXE","matching_strategy":"DoesNotEqual"},
+      {"kind":"Exe","id":"WINWORD.EXE","matching_strategy":"DoesNotEqual"},
+      {"kind":"Exe","id":"WINWORD.exe","matching_strategy":"DoesNotEqual"},
+      {"kind":"Exe","id":"EXCEL.EXE","matching_strategy":"DoesNotEqual"},
+      {"kind":"Exe","id":"OUTLOOK.EXE","matching_strategy":"DoesNotEqual"},
+      {"kind":"Exe","id":"olk.exe","matching_strategy":"DoesNotEqual"},
+      {"kind":"Exe","id":"ONENOTE.EXE","matching_strategy":"DoesNotEqual"},
+      {"kind":"Exe","id":"MSACCESS.EXE","matching_strategy":"DoesNotEqual"},
+      {"kind":"Exe","id":"MSPUB.EXE","matching_strategy":"DoesNotEqual"},
+      {"kind":"Exe","id":"VISIO.EXE","matching_strategy":"DoesNotEqual"},
+      {"kind":"Exe","id":"WINPROJ.EXE","matching_strategy":"DoesNotEqual"},
+      {"kind":"Exe","id":"lync.exe","matching_strategy":"DoesNotEqual"},
+      {"kind":"Exe","id":"Db.App.exe","matching_strategy":"DoesNotEqual"},
+      {"kind":"Exe","id":"ApplicationFrameHost.exe","matching_strategy":"DoesNotEqual"},
+      {"kind":"Exe","id":"piliplus.exe","matching_strategy":"DoesNotEqual"},
+      {"kind":"Exe","id":"Arduino App Lab.exe","matching_strategy":"DoesNotEqual"},
+      {"kind":"Exe","id":"PotPlayerMini64.exe","matching_strategy":"DoesNotEqual"},
+      {"kind":"Exe","id":"anich.exe","matching_strategy":"DoesNotEqual"},
+      {"kind":"Exe","id":"LTspice.exe","matching_strategy":"DoesNotEqual"},
+      {"kind":"Exe","id":"OneCommander.exe","matching_strategy":"DoesNotEqual"},
+      {"kind":"Exe","id":"ChatGPT.exe","matching_strategy":"DoesNotEqual"}
+    ],
+    [
+      {
+        "kind": "Exe",
+        "id": "ApplicationFrameHost.exe",
+        "matching_strategy": "Equals"
+      },
+      {
+        "kind": "Title",
+        "id": "Drawboard PDF",
+        "matching_strategy": "DoesNotContain"
+      }
+    ],
+    [
+      {
+        "kind": "Exe",
+        "id": "yasb.exe",
+        "matching_strategy": "Equals"
+      },
+      {
+        "kind": "Title",
+        "id": "Add New Task",
+        "matching_strategy": "Equals"
+      }
+    ],
+    [
+      {
+        "kind": "Exe",
+        "id": "yasb.exe",
+        "matching_strategy": "Equals"
+      },
+      {
+        "kind": "Title",
+        "id": "Edit Task",
+        "matching_strategy": "Equals"
+      }
+    ]
+  ],
+  "window_hiding_behaviour": "Cloak",
+  "cross_monitor_move_behaviour": "Insert",
+  "mouse_follows_focus": false,
+  "floating_layer_behaviour": "Tile",
+  "floating_layer_placement": "CenterAndResize",
+  "default_workspace_padding": 4,
+  "default_container_padding": 4,
+  "layout_defaults": {
+    "VerticalStack": {
+      "layout_options": {
+        "column_ratios": [
+          0.6
+        ]
+      }
+    },
+    "Scrolling": {
+      "layout_options": {
+        "scrolling": {
+          "columns": 1,
+          "center_focused_column": "Never"
+        }
+      },
+      "layout_options_rules": {
+        "2": {
+          "scrolling": {
+            "columns": 2,
+            "center_focused_column": "Never"
+          }
+        }
+      }
+    }
+  },
+  "border": true,
+  "border_implementation": "Windows",
+  "border_style": "System",
+  "border_width": 4,
+  "border_offset": -1,
+  "transparency": true,
+  "transparency_alpha": 235,
+  "animation": {
+    "enabled": {
+      "movement": true,
+      "workspace": false,
+      "transparency": false
+    },
+    "duration": {
+      "movement": 140,
+      "transparency": 140,
+      "workspace": 126
+    },
+    "fps": 60,
+    "style": "EaseOutSine",
+    "ghost_movement": true
+  },
+  "stackbar": {
+    "height": 24,
+    "mode": "OnStack",
+    "label": "Title",
+    "tabs": {
+      "width": 140,
+      "font_size": 12,
+      "font_family": "Segoe UI",
+      "focused_text": "#F4F6FB",
+      "unfocused_text": "#A7AFC0",
+      "background": "#07101D"
+    }
+  },
+  "theme": {
+    "palette": "Base16",
+    "name": "Ashes",
+    "unfocused_border": "Base03",
+    "bar_accent": "Base0D"
+  },
+  "monitors": [
+    {
+      "workspaces": [
+        {
+          "name": "I",
+          "layout": "Scrolling"
+        },
+        {
+          "name": "II",
+          "layout": "VerticalStack"
+        },
+        {
+          "name": "III",
+          "layout": "VerticalStack"
+        },
+        {
+          "name": "IV",
+          "layout": "VerticalStack"
+        },
+        {
+          "name": "V",
+          "layout": "VerticalStack"
+        },
+        {
+          "name": "VI",
+          "layout": "VerticalStack"
+        },
+        {
+          "name": "VII",
+          "layout": "VerticalStack"
+        }
+      ]
+    }
+  ]
+}

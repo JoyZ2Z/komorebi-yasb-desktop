@@ -1,0 +1,998 @@
+//! The tiles next to the edge of a window that is dragged to resize it follow
+//! the edge while it is dragged, and not only once it is let go.
+//!
+//! Windows says where a window that is being dragged is on every step, with
+//! a location change. They come far faster than anything can be laid out, so
+//! they are only a signal that the window has moved: one waits at most, and what
+//! is laid out is where the window is when it is looked at, which is the newest.
+//! Steps are laid out at most once every frame, so what is on the screen is
+//! as smooth as the pointer, and no more work is done than is seen.
+//!
+//! Every step, and the end of the drag, is worked out from the layout as it was
+//! when the user took hold of the window, and not from the step before: a drag
+//! ends the same with its steps as without them, and one that goes back to where
+//! it began puts the neighbours back.
+
+use crate::WindowsApi;
+use crate::animation::ANIMATION_DURATION_GLOBAL;
+use crate::animation::native_frame;
+use crate::core::OperationDirection;
+use crate::core::Rect;
+use crate::core::Sizing;
+use crate::window_manager::WindowManager;
+use crate::workspace::WorkspaceLayer;
+use color_eyre::eyre;
+use crossbeam_channel::Sender;
+use crossbeam_channel::bounded;
+use komorebi_scrolling::ScrollingSpace;
+use parking_lot::Mutex;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::LazyLock;
+use std::sync::OnceLock;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicIsize;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+use std::time::Instant;
+
+/// The least time between two steps that are laid out: a frame of a display
+/// that is refreshed 60 times a second
+const STEP_INTERVAL: Duration = Duration::from_millis(16);
+
+/// Lays out what is laid out while it is alive at once, and not animated: the
+/// neighbours of a window that is dragged follow it as it goes, and are not to be
+/// seen catching up
+pub struct Snapping;
+
+impl Snapping {
+    #[must_use]
+    pub fn new(paced: bool) -> Self {
+        PACED.store(paced, Ordering::SeqCst);
+        STEPPING.store(true, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for Snapping {
+    fn drop(&mut self) {
+        STEPPING.store(false, Ordering::SeqCst);
+        PACED.store(false, Ordering::SeqCst);
+    }
+}
+
+thread_local! {
+    static IN_PLACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Puts the windows that the thread lays out while it is alive where they go at once, and
+/// not by an animation. Interactive resize already provides a continuous series
+/// of positions, so starting a second animation for each step would lag behind it.
+pub struct InPlace {
+    previous: bool,
+}
+
+impl InPlace {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            previous: IN_PLACE.with(|in_place| in_place.replace(true)),
+        }
+    }
+}
+
+impl Default for InPlace {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for InPlace {
+    fn drop(&mut self) {
+        IN_PLACE.with(|in_place| in_place.set(self.previous));
+    }
+}
+
+/// Whether the thread is laying windows out in place, for a command that resizes them
+pub fn is_in_place() -> bool {
+    IN_PLACE.with(std::cell::Cell::get)
+}
+
+/// How long a window is given to get to where it was sent before it is sent
+/// somewhere else anyway
+const IN_FLIGHT: Duration = Duration::from_millis(100);
+
+/// Whether what is laid out for a step leaves windows that are yet to get where
+/// they were sent
+static PACED: AtomicBool = AtomicBool::new(false);
+
+/// Whether a window was left for the next step, so there is to be one
+static DEFERRED: AtomicBool = AtomicBool::new(false);
+
+/// Where the windows were last sent in a drag, and when
+static SENT: Mutex<Option<HashMap<isize, (Rect, Instant)>>> = Mutex::new(None);
+
+/// A window that is moved has to do all of the layout of what is in it, which
+/// takes a window such as File Explorer a good deal longer than the time between
+/// two steps. A move sent for every step waits in the queue of the window, which
+/// is busy for as long as there are any: it falls behind, and goes on catching up
+/// after the drag is over. So a window is not sent anywhere while it is yet to get
+/// to where it was sent last: the step after the next is for where it is to be then,
+/// and never for where it was.
+pub fn is_catching_up(hwnd: isize, layout: &Rect) -> bool {
+    if !PACED.load(Ordering::Relaxed) {
+        return false;
+    }
+
+    let sent = SENT
+        .lock()
+        .as_ref()
+        .and_then(|sent| sent.get(&hwnd).copied());
+
+    let Some((target, at)) = sent else {
+        return false;
+    };
+
+    let arrived = WindowsApi::window_rect(hwnd).is_ok_and(|rect| rect == target);
+
+    if arrived || at.elapsed() >= IN_FLIGHT {
+        return false;
+    }
+
+    // there is to be a step to put it where it is to be, if the drag goes
+    // no further
+    if target != *layout {
+        DEFERRED.store(true, Ordering::SeqCst);
+    }
+
+    true
+}
+
+/// How long after a drag ends the windows are looked at for ones that did not get
+/// where it left them, and then again, for the ones that were sent again
+const SETTLE_AFTER: [Duration; 2] = [Duration::from_millis(250), Duration::from_millis(350)];
+
+/// How many pixels a window can be from where it is to be, on any side, and be there: what
+/// rounding, a terminal's grid of cells and the frame a window has are.
+const SETTLE_TOLERANCE: i32 = 2;
+
+/// Which drag the windows are being looked at after
+static GENERATION: AtomicUsize = AtomicUsize::new(0);
+
+static SETTLE: OnceLock<Sender<(usize, usize, usize)>> = OnceLock::new();
+
+/// Whether a window that is at `rect` is not where it is to be, `layout`
+fn is_off(rect: &Rect, layout: &Rect) -> bool {
+    [
+        rect.left - layout.left,
+        rect.top - layout.top,
+        rect.right - layout.right,
+        rect.bottom - layout.bottom,
+    ]
+    .iter()
+    .any(|difference| difference.abs() > SETTLE_TOLERANCE)
+}
+
+/// Whether what is laid out is for a step of a drag, and not for its end
+pub fn is_pacing() -> bool {
+    PACED.load(Ordering::Relaxed)
+}
+
+/// A window has been sent to `layout`
+pub fn sent(hwnd: isize, layout: &Rect) {
+    SENT.lock()
+        .get_or_insert_with(HashMap::new)
+        .insert(hwnd, (*layout, Instant::now()));
+}
+
+/// Real rectangles for the active touchpad gesture. No window is hidden for motion.
+struct PanPosition {
+    origin: Rect,
+    target: Rect,
+}
+
+static PAN_POSITIONS: LazyLock<Mutex<HashMap<isize, PanPosition>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static GLIDING: AtomicBool = AtomicBool::new(false);
+
+pub fn tracked_by_pan(hwnd: isize) -> bool {
+    PAN_POSITIONS.lock().contains_key(&hwnd)
+}
+
+pub fn begin_steps() -> bool {
+    GENERATION.fetch_add(1, Ordering::SeqCst);
+    let interrupted = native_frame::cancel_pan();
+    PAN_POSITIONS.lock().clear();
+    SENT.lock().take();
+    interrupted
+}
+
+pub fn cancel_pan_positions() {
+    native_frame::cancel_pan();
+    PAN_POSITIONS.lock().clear();
+}
+
+pub fn track_pan(windows: &[(isize, Rect)]) {
+    let mut positions = PAN_POSITIONS.lock();
+    for &(hwnd, origin) in windows {
+        if !WindowsApi::is_iconic(hwnd)
+            && !WindowsApi::is_window_cloaked(hwnd).unwrap_or(true)
+            && let Ok(target) = WindowsApi::window_rect(hwnd)
+        {
+            positions.insert(hwnd, PanPosition { origin, target });
+        }
+    }
+}
+
+pub fn record_pan_target(hwnd: isize, target: &Rect) -> bool {
+    if !GLIDING.load(Ordering::Relaxed) {
+        return false;
+    }
+    if let Some(position) = PAN_POSITIONS.lock().get_mut(&hwnd) {
+        position.target = *target;
+        return true;
+    }
+    false
+}
+
+pub struct Gliding;
+
+impl Gliding {
+    pub fn begin() -> Self {
+        GLIDING.store(true, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for Gliding {
+    fn drop(&mut self) {
+        GLIDING.store(false, Ordering::SeqCst);
+    }
+}
+
+pub fn glide(from_shift: f64, to_shift: f64, work_area: Rect) {
+    native_frame::cancel_pan();
+    let positions = std::mem::take(&mut *PAN_POSITIONS.lock());
+    // Position every window on the same strip all the way to the last frame.
+    // Parking rectangles are discontinuous off-screen endpoints, not animation
+    // destinations: lerping to each of them separately can open visible gaps.
+    let drawn_shift = positions
+        .iter()
+        .filter_map(|(&hwnd, position)| {
+            let current = WindowsApi::window_rect(hwnd).ok()?;
+            let overlap = (current.left + current.right).min(work_area.left + work_area.right)
+                - current.left.max(work_area.left);
+            (current.right > 0 && overlap > current.right / 4)
+                .then_some(f64::from(current.left - position.origin.left))
+        })
+        .min_by(|a, b| (a - from_shift).abs().total_cmp(&(b - from_shift).abs()))
+        .unwrap_or(from_shift);
+    let placements: Vec<_> = positions
+        .into_iter()
+        .map(|(hwnd, position)| native_frame::PanLanding {
+            hwnd,
+            from: shifted(&position.origin, drawn_shift),
+            to: shifted(&position.origin, to_shift),
+            layout: position.target,
+        })
+        .collect();
+    if !placements.is_empty() {
+        let duration = Duration::from_millis(ANIMATION_DURATION_GLOBAL.load(Ordering::SeqCst));
+        native_frame::settle_scrolling_pan(placements, duration, work_area);
+    }
+}
+
+fn shifted(rect: &Rect, shift: f64) -> Rect {
+    #[allow(clippy::cast_possible_truncation)]
+    let by = shift.round() as i32;
+    Rect {
+        left: rect.left + by,
+        ..*rect
+    }
+}
+
+pub fn shift_pan(shift: f64, work_area: Rect) -> bool {
+    let positions = PAN_POSITIONS.lock();
+    if positions.is_empty() {
+        return false;
+    }
+    native_frame::follow_scrolling_pan(
+        positions
+            .iter()
+            .map(|(&hwnd, position)| (hwnd, shifted(&position.origin, shift)))
+            .collect(),
+        work_area,
+    );
+    true
+}
+
+/// How soon a window that a step left alone, as it had not got where it was sent, is
+/// looked at again: a window that is quick to move, which a terminal is, is there
+/// in well under the time between two steps, and waiting for the next step would
+/// have it move half as often as it can
+const RETRY_AFTER: Duration = Duration::from_millis(6);
+
+/// The window that has its edge dragged, or 0
+static DRAGGED: AtomicIsize = AtomicIsize::new(0);
+
+/// Whether the window manager has been told of a step that it has not yet got to
+static STEP_WAITING: AtomicBool = AtomicBool::new(false);
+
+/// Whether the workspace is being laid out for a step of a drag
+static STEPPING: AtomicBool = AtomicBool::new(false);
+
+static STEPS: OnceLock<Sender<()>> = OnceLock::new();
+
+/// What the workspace was when the user took hold of the edge of a window
+struct Kept {
+    hwnd: isize,
+    monitor_idx: usize,
+    workspace_idx: usize,
+    /// Where the window was, which is what the drag is measured from
+    started_from: Rect,
+    containers: usize,
+    resize_dimensions: Vec<Option<Rect>>,
+    latest_layout: Vec<Rect>,
+    /// What a scrolling layout has been given: the widths of its columns and where
+    /// the strip is
+    scrolling: Option<ScrollingSpace<String>>,
+    /// Whether a step has laid out the workspace differently from this
+    stepped: bool,
+}
+
+static KEPT: Mutex<Option<Kept>> = Mutex::new(None);
+
+/// Whether the window is one that the user has hold of by an edge, which is
+/// theirs until they let go: it is not put on its tile by a layout
+pub fn is_dragging(hwnd: isize) -> bool {
+    hwnd != 0 && DRAGGED.load(Ordering::Relaxed) == hwnd
+}
+
+/// Whether the workspace is being laid out for a step of a drag, which is to
+/// be seen as it is done, and not animated
+pub fn is_stepping() -> bool {
+    STEPPING.load(Ordering::Relaxed)
+}
+
+/// The window has moved: if it is the one being dragged, a step is to be laid out
+/// unless one is waiting to be, as it will look for where the window is.
+pub fn window_moved(hwnd: isize) {
+    if !is_dragging(hwnd) || STEP_WAITING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+
+    if let Some(steps) = STEPS.get() {
+        // a step is waiting if it is full, which is all there is to say
+        let _ = steps.try_send(());
+    }
+}
+
+/// The user has taken hold of the window, by its title bar or an edge: it is
+/// theirs until they let go
+pub fn taken_hold_of(hwnd: isize) {
+    STEP_WAITING.store(false, Ordering::SeqCst);
+    DRAGGED.store(hwnd, Ordering::SeqCst);
+}
+
+/// The user has let go: nothing of the window is left alone, and there is no more
+/// to follow. What was kept is for the end of the drag to put back.
+pub fn let_go(hwnd: isize) {
+    if is_dragging(hwnd) {
+        DRAGGED.store(0, Ordering::SeqCst);
+    }
+}
+
+/// The edges a drag moved, as a window manager is asked to move them: which
+/// edge, whether the tile is to grow or shrink at it, and by how much. A shared
+/// edge is moved by half of what the layout is given.
+///
+/// A rect is (left, top, width, height), so these are worked out from the
+/// edges.
+pub fn edges_moved(from: &Rect, to: &Rect) -> Vec<(OperationDirection, Sizing, i32)> {
+    let edges = |r: &Rect| (r.left, r.top, r.left + r.right, r.top + r.bottom);
+    let (start_left, start_top, start_right, start_bottom) = edges(from);
+    let (end_left, end_top, end_right, end_bottom) = edges(to);
+
+    [
+        (OperationDirection::Left, end_left - start_left),
+        (OperationDirection::Up, end_top - start_top),
+        (OperationDirection::Right, end_right - start_right),
+        (OperationDirection::Down, end_bottom - start_bottom),
+    ]
+    .into_iter()
+    .filter(|(_, by)| *by != 0)
+    .map(|(edge, by)| {
+        let outward = match edge {
+            OperationDirection::Left | OperationDirection::Up => by < 0,
+            OperationDirection::Right | OperationDirection::Down => by > 0,
+        };
+
+        let sizing = if outward {
+            Sizing::Increase
+        } else {
+            Sizing::Decrease
+        };
+
+        (edge, sizing, by.abs() * 2)
+    })
+    .collect()
+}
+
+/// Whether a window that is now `to` has been resized from `from`, and not just
+/// moved
+pub fn is_resized(from: &Rect, to: &Rect) -> bool {
+    from.right != to.right || from.bottom != to.bottom
+}
+
+/// Follow what is signalled by `window_moved`
+pub fn listen_for_steps(wm: Arc<Mutex<WindowManager>>) {
+    let (tx, rx) = bounded::<()>(1);
+    if STEPS.set(tx).is_err() {
+        return;
+    }
+
+    // A window can be sent where it is to be and not get there: one that is busy with
+    // what an earlier move made it do is seen to be left where that put it. So when
+    // a drag is over the windows are looked at, a quarter of a second after, when
+    // they have done what they were going to, and any that are not where they are to
+    // be are sent there again, and looked at once more after that.
+    let (settle_tx, settle_rx) = bounded::<(usize, usize, usize)>(1);
+    if SETTLE.set(settle_tx).is_ok() {
+        let wm = wm.clone();
+
+        std::thread::spawn(move || {
+            while let Ok((generation, monitor_idx, workspace_idx)) = settle_rx.recv() {
+                for wait in SETTLE_AFTER {
+                    std::thread::sleep(wait);
+
+                    // another drag has begun
+                    if GENERATION.load(Ordering::SeqCst) != generation {
+                        break;
+                    }
+
+                    match wm.lock().live_resize_settle(monitor_idx, workspace_idx) {
+                        Ok(0) => {
+                            tracing::debug!(
+                                "live resize: after the drag, every window is where it is to be"
+                            );
+                            break;
+                        }
+                        Ok(sent) => {
+                            tracing::debug!(
+                                "live resize: after the drag, {sent} window(s) were not where they are to be"
+                            );
+                        }
+                        Err(error) => {
+                            tracing::debug!("live resize: {error}");
+                            break;
+                        }
+                    }
+                }
+
+                // the windows have done what they were going to, if there is
+                // no other drag that the pictures are for
+                if GENERATION.load(Ordering::SeqCst) == generation {}
+            }
+        });
+    }
+
+    std::thread::spawn(move || {
+        while rx.recv().is_ok() {
+            let began = Instant::now();
+
+            // from here a move is signalled again, and the newest is looked at
+            STEP_WAITING.store(false, Ordering::Release);
+
+            if let Err(error) = wm.lock().live_resize_step() {
+                tracing::debug!("live resize: {error}");
+            }
+
+            // a window was left to get where it was sent, and the drag may
+            // have stopped short of another step: look at it again soon, and
+            // otherwise no more often than the display shows steps
+            let deferred = DEFERRED.swap(false, Ordering::SeqCst);
+            if deferred {
+                // after the step, and not from when it began: a step takes
+                // a good part of this, and the window manager is not to be
+                // held by steps that follow one another
+                std::thread::sleep(RETRY_AFTER);
+            } else if let Some(left) = STEP_INTERVAL.checked_sub(began.elapsed()) {
+                std::thread::sleep(left);
+            }
+
+            if deferred
+                && DRAGGED.load(Ordering::Relaxed) != 0
+                && !STEP_WAITING.swap(true, Ordering::AcqRel)
+                && let Some(steps) = STEPS.get()
+            {
+                let _ = steps.try_send(());
+            }
+        }
+    });
+}
+
+/// How far a window can have got between the user taking hold of an edge and the start of the
+/// drag being handled, which a fast drag makes a good many pixels
+const DRAG_LAG_ALLOWANCE: i32 = 64;
+
+/// Where a drag by the edges of a window began, given the rect the window had when the start of
+/// the drag was handled, the rect it has now and the tile it was put in.
+///
+/// The start is handled after the drag has begun, so an edge that has moved since then was taken
+/// from the tile's edge, not from where it had got to: measuring from the latter loses what the
+/// user dragged before that, which is more the longer the drag. An edge that has not moved is
+/// not being dragged and is left as it was read, as is an edge that is too far from its tile
+/// for that to be the reason (a window that cannot be as small as its tile).
+pub fn drag_origin(started_from: &Rect, now: &Rect, tile: Option<&Rect>) -> Rect {
+    let Some(tile) = tile else {
+        return *started_from;
+    };
+
+    let edge = |started: i32, now: i32, tile: i32| {
+        if now != started && (started - tile).abs() <= DRAG_LAG_ALLOWANCE {
+            tile
+        } else {
+            started
+        }
+    };
+
+    // A Rect is (left, top, width, height); work in edges instead
+    let left = edge(started_from.left, now.left, tile.left);
+    let top = edge(started_from.top, now.top, tile.top);
+    let right = edge(
+        started_from.left + started_from.right,
+        now.left + now.right,
+        tile.left + tile.right,
+    );
+    let bottom = edge(
+        started_from.top + started_from.bottom,
+        now.top + now.bottom,
+        tile.top + tile.bottom,
+    );
+
+    Rect {
+        left,
+        top,
+        right: right - left,
+        bottom: bottom - top,
+    }
+}
+
+impl WindowManager {
+    /// The user has taken hold of a window by its title bar or an edge, which
+    /// is not known to be either yet: what the workspace is is kept in case it
+    /// is an edge.
+    pub fn live_resize_begin(&mut self, hwnd: isize, started_from: Rect) {
+        GENERATION.fetch_add(1, Ordering::SeqCst);
+        cancel_pan_positions();
+        *KEPT.lock() = None;
+        SENT.lock().take();
+
+        let monitor_idx = self.focused_monitor_idx();
+        let Ok(workspace_idx) = self.focused_workspace_idx() else {
+            return;
+        };
+        let Ok(workspace) = self.focused_workspace() else {
+            return;
+        };
+
+        let follows = workspace.tile
+            && workspace.layer == WorkspaceLayer::Tiling
+            && workspace.maximized_window.is_none()
+            && workspace.monocle_container.is_none()
+            // the columns of a scrolling layout are not resized by what is kept
+            && workspace.container_idx_for_window(hwnd).is_some();
+
+        if !follows {
+            return;
+        }
+
+        *KEPT.lock() = Some(Kept {
+            hwnd,
+            monitor_idx,
+            workspace_idx,
+            started_from,
+            containers: workspace.containers().len(),
+            resize_dimensions: workspace.resize_dimensions.clone(),
+            latest_layout: workspace.latest_layout.clone(),
+            scrolling: workspace.scrolling.clone(),
+            stepped: false,
+        });
+    }
+
+    /// Lay out the workspace for where the user has the edge of the window now
+    pub fn live_resize_step(&mut self) -> eyre::Result<()> {
+        if self.is_paused {
+            return Ok(());
+        }
+
+        let mut kept = KEPT.lock();
+        let Some(kept) = kept.as_mut() else {
+            return Ok(());
+        };
+
+        // let go already
+        if !is_dragging(kept.hwnd) {
+            return Ok(());
+        }
+
+        let now = WindowsApi::window_rect(kept.hwnd)?;
+
+        // a window moved by its title bar changes no tile until it is let go,
+        // and a drag that has gone back to where it began is a step that puts
+        // the neighbours back
+        if !is_resized(&kept.started_from, &now) && !kept.stepped {
+            return Ok(());
+        }
+
+        if self.focused_monitor_idx() != kept.monitor_idx
+            || self.focused_workspace_idx()? != kept.workspace_idx
+        {
+            return Ok(());
+        }
+
+        let monitor_offset = self.work_area_offset;
+        let workspace = self.focused_workspace_mut()?;
+
+        // a window that opens or closes in the middle of a drag changes what the
+        // layout is made of: there is nothing to follow until the end
+        if !workspace.tile || workspace.containers().len() != kept.containers {
+            return Ok(());
+        }
+
+        workspace.resize_dimensions = kept.resize_dimensions.clone();
+        workspace.latest_layout = kept.latest_layout.clone();
+        workspace.scrolling = kept.scrolling.clone();
+
+        if let Some(idx) = workspace.container_idx_for_window(kept.hwnd) {
+            workspace.focus_container(idx);
+        }
+
+        let tile = workspace
+            .container_idx_for_window(kept.hwnd)
+            .and_then(|idx| kept.latest_layout.get(idx));
+        let started_from = drag_origin(&kept.started_from, &now, tile);
+
+        for (edge, sizing, by) in edges_moved(&started_from, &now) {
+            self.resize_window(edge, sizing, by, false)?;
+        }
+
+        kept.stepped = true;
+
+        let _snapping = Snapping::new(true);
+        native_frame::with_frame(|| {
+            self.focused_monitor_mut()
+                .ok_or_else(|| eyre::eyre!("there is no monitor"))
+                .and_then(|monitor| monitor.update_focused_workspace(monitor_offset))
+        })
+    }
+
+    /// The user has let go: the workspace is what it was when they took hold,
+    /// for the end of the drag to work out what it did from there, as it does
+    /// when there were no steps.
+    ///
+    /// The neighbours of a window that was followed are where the last step put
+    /// them, a few pixels from where the end of the drag does, which is not to be
+    /// animated: they are laid out at once for as long as what is returned lives.
+    #[must_use]
+    pub fn live_resize_end(&mut self) -> Option<Snapping> {
+        let kept = KEPT.lock().take()?;
+
+        if !kept.stepped {
+            return None;
+        }
+
+        SENT.lock().take();
+        let snapping = Snapping::new(false);
+
+        if self.focused_monitor_idx() != kept.monitor_idx
+            || self.focused_workspace_idx().ok() != Some(kept.workspace_idx)
+        {
+            return Some(snapping);
+        }
+
+        if let Ok(workspace) = self.focused_workspace_mut()
+            && workspace.containers().len() == kept.containers
+        {
+            workspace.resize_dimensions = kept.resize_dimensions;
+            workspace.latest_layout = kept.latest_layout;
+            workspace.scrolling = kept.scrolling;
+        }
+
+        // a step may have left a window short of where the end of the drag sends it
+        // a step may have left a window short of where the end of the drag sends it
+        if let Some(settle) = SETTLE.get() {
+            let _ = settle.try_send((
+                GENERATION.load(Ordering::SeqCst),
+                kept.monitor_idx,
+                kept.workspace_idx,
+            ));
+        }
+
+        Some(snapping)
+    }
+
+    /// Send the windows of the workspace that are not where its layout puts them
+    /// to where it does, and say how many there were. Nothing is done for another
+    /// workspace than the one that is on show.
+    pub fn live_resize_settle(
+        &mut self,
+        monitor_idx: usize,
+        workspace_idx: usize,
+    ) -> eyre::Result<usize> {
+        if self.is_paused
+            || self.focused_monitor_idx() != monitor_idx
+            || self.focused_workspace_idx()? != workspace_idx
+        {
+            return Ok(0);
+        }
+
+        let workspace = self.focused_workspace()?;
+
+        if !workspace.tile
+            || workspace.monocle_container.is_some()
+            || workspace.maximized_window.is_some()
+        {
+            return Ok(0);
+        }
+
+        let mut sent = 0;
+
+        for (idx, container) in workspace.containers().iter().enumerate() {
+            let (Some(layout), Some(window)) =
+                (workspace.latest_layout.get(idx), container.focused_window())
+            else {
+                continue;
+            };
+
+            if crate::HIDDEN_HWNDS.lock().contains(&window.hwnd)
+                || is_dragging(window.hwnd)
+                || window.is_miminized()
+            {
+                continue;
+            }
+
+            let Ok(rect) = WindowsApi::window_rect(window.hwnd) else {
+                continue;
+            };
+
+            if is_off(&rect, layout) {
+                tracing::debug!(
+                    "live resize: hwnd {} is at {rect:?} after the drag, sent again to {layout:?}",
+                    window.hwnd
+                );
+                let _ = WindowsApi::position_window(window.hwnd, layout, false, true);
+                sent += 1;
+            }
+        }
+
+        Ok(sent)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_window_is_shifted_along_the_screen_and_nowhere_else() {
+        let rect = Rect {
+            left: 100,
+            top: 20,
+            right: 400,
+            bottom: 300,
+        };
+
+        assert_eq!(super::shifted(&rect, 0.0), rect);
+        assert_eq!(super::shifted(&rect, 50.4).left, 150);
+        assert_eq!(super::shifted(&rect, -250.6).left, -151);
+        assert_eq!(super::shifted(&rect, -250.6).top, 20);
+        assert_eq!(super::shifted(&rect, 9.0).right, 400);
+    }
+
+    use super::*;
+
+    fn rect(left: i32, top: i32, width: i32, height: i32) -> Rect {
+        Rect {
+            left,
+            top,
+            right: width,
+            bottom: height,
+        }
+    }
+
+    /// What `edges_moved` says, in words, as the edges and the sizing are not
+    /// comparable
+    fn moved(from: &Rect, to: &Rect) -> Vec<(&'static str, &'static str, i32)> {
+        edges_moved(from, to)
+            .into_iter()
+            .map(|(edge, sizing, by)| {
+                let edge = match edge {
+                    OperationDirection::Left => "left",
+                    OperationDirection::Right => "right",
+                    OperationDirection::Up => "up",
+                    OperationDirection::Down => "down",
+                };
+                let sizing = match sizing {
+                    Sizing::Increase => "increase",
+                    Sizing::Decrease => "decrease",
+                };
+                (edge, sizing, by)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn dragging_the_right_edge_out_moves_that_edge_alone() {
+        let moved = moved(&rect(0, 0, 100, 50), &rect(0, 0, 130, 50));
+
+        assert_eq!(moved, vec![("right", "increase", 60)]);
+    }
+
+    #[test]
+    fn dragging_the_left_edge_in_shrinks_the_tile_there() {
+        let moved = moved(&rect(0, 0, 100, 50), &rect(20, 0, 80, 50));
+
+        assert_eq!(moved, vec![("left", "decrease", 40)]);
+    }
+
+    #[test]
+    fn a_corner_moves_two_edges() {
+        let moved = moved(&rect(10, 10, 100, 50), &rect(10, 10, 90, 70));
+
+        assert_eq!(
+            moved,
+            vec![("right", "decrease", 20), ("down", "increase", 40)]
+        );
+    }
+
+    #[test]
+    fn a_window_that_is_where_it_was_moved_no_edge() {
+        let at = rect(5, 5, 100, 50);
+        assert!(moved(&at, &at).is_empty());
+    }
+
+    #[test]
+    fn a_window_that_changed_size_was_resized_and_one_that_did_not_was_moved() {
+        assert!(is_resized(&rect(0, 0, 100, 50), &rect(0, 0, 101, 50)));
+        assert!(is_resized(&rect(0, 0, 100, 50), &rect(0, 0, 100, 49)));
+        assert!(!is_resized(&rect(0, 0, 100, 50), &rect(40, 30, 100, 50)));
+    }
+
+    #[test]
+    fn a_window_is_where_it_is_to_be_to_within_a_couple_of_pixels() {
+        let layout = rect(100, 50, 400, 300);
+
+        assert!(!is_off(&layout, &layout));
+        assert!(!is_off(&rect(102, 48, 402, 298), &layout));
+        // the 48 pixels that a window was found short of the end of a drag by
+        assert!(is_off(&rect(100, 50, 352, 300), &layout));
+        assert!(is_off(&rect(103, 50, 400, 300), &layout));
+    }
+
+    #[test]
+    fn only_the_window_that_has_its_edge_dragged_is_left_alone() {
+        let_go(DRAGGED.load(Ordering::SeqCst));
+        assert!(!is_dragging(0));
+        assert!(!is_dragging(7));
+
+        taken_hold_of(7);
+        assert!(is_dragging(7));
+        assert!(!is_dragging(8));
+
+        let_go(8);
+        assert!(is_dragging(7));
+        let_go(7);
+        assert!(!is_dragging(7));
+    }
+
+    #[test]
+    fn a_window_that_has_not_got_where_it_was_sent_is_left_for_the_next_step() {
+        // there is no window with this handle, so it never gets anywhere
+        let hwnd = 0x7fff_0001;
+        let there = rect(0, 0, 100, 50);
+        let elsewhere = rect(10, 0, 90, 50);
+
+        SENT.lock().take();
+        DEFERRED.store(false, Ordering::SeqCst);
+
+        {
+            let _steps = Snapping::new(true);
+
+            // nothing was sent to it yet
+            assert!(!is_catching_up(hwnd, &there));
+
+            sent(hwnd, &there);
+            assert!(is_catching_up(hwnd, &there));
+            assert!(
+                !DEFERRED.load(Ordering::SeqCst),
+                "it is where it is to be sent"
+            );
+
+            assert!(is_catching_up(hwnd, &elsewhere));
+            assert!(
+                DEFERRED.load(Ordering::SeqCst),
+                "it is to be sent elsewhere"
+            );
+        }
+
+        // the end of a drag puts everything where it is to be
+        let _end = Snapping::new(false);
+        assert!(!is_catching_up(hwnd, &elsewhere));
+
+        SENT.lock().take();
+    }
+
+    fn edges_rect(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
+        Rect {
+            left,
+            top,
+            right: right - left,
+            bottom: bottom - top,
+        }
+    }
+
+    #[test]
+    fn an_edge_dragged_before_the_start_was_handled_is_measured_from_the_tile() {
+        let tile = edges_rect(27, 27, 623, 725);
+        // read after the right edge had gone 7px
+        let started_from = edges_rect(27, 27, 630, 725);
+        let now = edges_rect(27, 27, 683, 725);
+
+        assert_eq!(
+            drag_origin(&started_from, &now, Some(&tile)),
+            edges_rect(27, 27, 623, 725)
+        );
+    }
+
+    #[test]
+    fn an_edge_that_did_not_move_is_left_as_it_was_read() {
+        // a window that cannot be as narrow as its tile, dragged by the other edge
+        let tile = edges_rect(27, 27, 623, 725);
+        let started_from = edges_rect(27, 27, 650, 725);
+        let now = edges_rect(27, 27, 650, 760);
+
+        assert_eq!(
+            drag_origin(&started_from, &now, Some(&tile)),
+            edges_rect(27, 27, 650, 725)
+        );
+    }
+
+    #[test]
+    fn an_edge_far_from_its_tile_is_left_as_it_was_read() {
+        let tile = edges_rect(27, 27, 623, 725);
+        let started_from = edges_rect(27, 27, 800, 725);
+        let now = edges_rect(27, 27, 830, 725);
+
+        assert_eq!(drag_origin(&started_from, &now, Some(&tile)), started_from);
+    }
+
+    #[test]
+    fn there_is_nothing_to_go_by_without_a_tile() {
+        let started_from = edges_rect(27, 27, 630, 725);
+        let now = edges_rect(27, 27, 683, 725);
+
+        assert_eq!(drag_origin(&started_from, &now, None), started_from);
+    }
+
+    #[test]
+    fn windows_are_laid_out_in_place_for_as_long_as_the_guard_lives_on_its_thread_alone() {
+        assert!(!is_in_place());
+
+        {
+            let _outer = InPlace::new();
+            assert!(is_in_place());
+
+            {
+                let _inner = InPlace::new();
+                assert!(is_in_place());
+            }
+            assert!(is_in_place(), "the outer guard is still alive");
+
+            std::thread::spawn(|| assert!(!is_in_place()))
+                .join()
+                .unwrap();
+        }
+
+        assert!(!is_in_place());
+    }
+}

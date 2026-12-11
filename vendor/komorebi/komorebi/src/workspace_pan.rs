@@ -1,0 +1,730 @@
+//! Interactive workspace transitions on a single display using real HWNDs.
+
+use std::sync::{Arc, OnceLock, Weak};
+use std::time::Duration;
+
+use color_eyre::eyre;
+use komorebi_scrolling::snap_pan;
+use parking_lot::Mutex;
+
+use crate::animation::native_frame::{self, PanLanding};
+use crate::animation::transition::{self, shifted};
+use crate::core::{CycleDirection, HidingBehaviour, Rect, SocketMessage};
+use crate::pan::ReleaseMotion;
+use crate::state::State;
+use crate::window_manager::WindowManager;
+use crate::workspace::Workspace;
+use crate::{HIDDEN_HWNDS, HIDING_BEHAVIOUR, Notification, NotificationEvent, Window, WindowsApi};
+
+/// The gain is constant while the fingers are down. A full view takes 4 cm.
+const CM_PER_VIEW: f64 = 4.0;
+
+static MANAGER: OnceLock<Weak<Mutex<WindowManager>>> = OnceLock::new();
+
+pub(crate) fn register(manager: &Arc<Mutex<WindowManager>>) {
+    let _ = MANAGER.set(Arc::downgrade(manager));
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum GestureAxis {
+    Undecided(Option<f64>),
+    Horizontal,
+    Vertical,
+}
+
+impl Default for GestureAxis {
+    fn default() -> Self {
+        Self::Undecided(None)
+    }
+}
+
+#[derive(Debug)]
+struct Motion {
+    height: i32,
+    /// Positive for a workspace entering from above.
+    sign: i32,
+    distance: f64,
+}
+
+impl Motion {
+    fn push(&mut self, dy: f64) -> f64 {
+        let delta = dy * f64::from(self.sign) * f64::from(self.height) / CM_PER_VIEW;
+        self.distance = (self.distance + delta).clamp(0.0, f64::from(self.height));
+        delta
+    }
+
+    fn offset(&self) -> i32 {
+        self.distance.round() as i32 * self.sign
+    }
+
+    fn commit(&self, velocity: f64) -> bool {
+        let height = f64::from(self.height);
+        // Like Scrolling, project the release and choose the closest alignment.
+        // Vertical gestures have just two possible alignments.
+        snap_pan(self.distance, velocity, &[height, 0.0], 0.0, height) > 0.0
+    }
+}
+
+type Windows = Vec<(isize, Rect)>;
+
+#[derive(Debug)]
+pub(crate) struct WorkspacePan {
+    monitor: usize,
+    source: usize,
+    target: usize,
+    token: u64,
+    clip: Rect,
+    foreground: Option<isize>,
+    top_bar: Option<isize>,
+    motion: Motion,
+    release: ReleaseMotion,
+    outgoing: Windows,
+    incoming: Windows,
+    settling: Option<bool>,
+}
+
+impl WorkspacePan {
+    fn keep_bar_in_front(&self) {
+        let Some(bar) = self.top_bar else { return };
+        let window = Window::from(bar);
+        if !window.is_visible() {
+            return;
+        }
+        let mut raise = !WindowsApi::is_topmost(bar);
+        let mut next = WindowsApi::top_window().ok();
+        for _ in 0..128 {
+            let Some(hwnd) = next else { break };
+            if hwnd == bar || raise {
+                break;
+            }
+            if self
+                .outgoing
+                .iter()
+                .chain(&self.incoming)
+                .any(|&(id, _)| id == hwnd)
+            {
+                raise = true;
+                break;
+            }
+            next = WindowsApi::next_window(hwnd).ok();
+        }
+        if raise
+            && window
+                .exe()
+                .is_ok_and(|exe| exe.eq_ignore_ascii_case("yasb.exe"))
+        {
+            WindowsApi::pin_appbar(bar);
+        }
+    }
+
+    fn positions(&self, offset: i32) -> Windows {
+        self.outgoing
+            .iter()
+            .map(|&(hwnd, rect)| (hwnd, shifted(rect, offset)))
+            .chain(self.incoming.iter().map(|&(hwnd, rect)| {
+                (
+                    hwnd,
+                    shifted(rect, offset - self.motion.height * self.motion.sign),
+                )
+            }))
+            .collect()
+    }
+
+    fn matches(&self, wm: &WindowManager) -> bool {
+        wm.focused_monitor_idx() == self.monitor
+            && wm.focused_workspace_idx().ok() == Some(self.source)
+            && wm
+                .focused_monitor()
+                .is_some_and(|monitor| monitor.size == self.clip)
+    }
+}
+
+fn matches_top_appbar(frame: Rect, monitor: Rect, work_area: Rect) -> bool {
+    work_area.top > monitor.top
+        && (frame.top - monitor.top).abs() <= 2
+        && (frame.top + frame.bottom - work_area.top).abs() <= 2
+        && (frame.left - work_area.left).abs() <= 2
+        && (frame.right - work_area.right).abs() <= 2
+}
+
+fn find_top_yasb_bar(monitor: Rect, work_area: Rect) -> Option<isize> {
+    if work_area.top <= monitor.top {
+        return None;
+    }
+    let mut hwnd = WindowsApi::top_window().ok()?;
+    for _ in 0..512 {
+        let window = Window::from(hwnd);
+        if window.is_visible()
+            && WindowsApi::window_rect(hwnd)
+                .is_ok_and(|rect| matches_top_appbar(rect, monitor, work_area))
+            && window
+                .exe()
+                .is_ok_and(|exe| exe.eq_ignore_ascii_case("yasb.exe"))
+        {
+            return Some(hwnd);
+        }
+        hwnd = WindowsApi::next_window(hwnd).ok()?;
+    }
+    None
+}
+
+fn intersects(rect: Rect, clip: Rect) -> bool {
+    rect.right > 0
+        && rect.bottom > 0
+        && rect.left < clip.left + clip.right
+        && rect.left + rect.right > clip.left
+        && rect.top < clip.top + clip.bottom
+        && rect.top + rect.bottom > clip.top
+}
+
+fn preview_windows(workspace: &Workspace, clip: Rect, incoming: bool) -> Windows {
+    let parked: std::collections::HashSet<_> = workspace
+        .scrolling_lefts()
+        .into_iter()
+        .filter_map(|(hwnd, _, visible)| (!visible).then_some(hwnd))
+        .collect();
+    workspace
+        .windows_on_show()
+        .into_iter()
+        .filter(|window| {
+            !window.is_miminized()
+                && window.is_visible()
+                && !parked.contains(&window.hwnd)
+                && !window.is_maximized()
+        })
+        .filter_map(|window| {
+            let actual = WindowsApi::window_rect(window.hwnd).ok()?;
+            let layout = workspace
+                .container_idx_for_window(window.hwnd)
+                .and_then(|index| workspace.latest_layout.get(index));
+            // A hidden window from an earlier discrete transition may still be off-screen.
+            // Use its last layout origin and keep the HWND's current size for translation.
+            let rect = if incoming
+                && workspace.tile
+                && let Some(layout) = layout
+            {
+                Rect {
+                    left: layout.left,
+                    top: layout.top,
+                    ..actual
+                }
+            } else {
+                actual
+            };
+            let available = if incoming {
+                HIDDEN_HWNDS.lock().contains(&window.hwnd)
+            } else {
+                window.is_cloaked().is_ok_and(|cloaked| !cloaked)
+            };
+            (available && intersects(rect, clip)).then_some((window.hwnd, rect))
+        })
+        .collect()
+}
+
+impl WindowManager {
+    pub(crate) fn workspace_pan_begin(
+        &mut self,
+        dy: f64,
+        first_t: Option<f64>,
+    ) -> eyre::Result<()> {
+        self.abort_pan_for_workspace_switch();
+        let Some(monitor) = self.focused_monitor() else {
+            return Ok(());
+        };
+        let count = monitor.workspaces().len();
+        if count < 2
+            || WindowsApi::monitor_rects().len() != 1
+            || !matches!(*HIDING_BEHAVIOUR.lock(), HidingBehaviour::Cloak)
+            || !crate::animation::workspace_transitions_enabled()
+            || monitor.size.bottom <= 0
+        {
+            return Ok(());
+        }
+        let clip = monitor.size;
+        let top_bar = find_top_yasb_bar(clip, monitor.work_area_size);
+        let source = monitor.focused_workspace_idx();
+        let sign = if dy < 0.0 { -1 } else { 1 };
+        let target = if sign < 0 {
+            (source + 1) % count
+        } else {
+            (source + count - 1) % count
+        };
+        let (Some(leaving), Some(entering)) = (
+            monitor.workspaces().get(source),
+            monitor.workspaces().get(target),
+        ) else {
+            return Ok(());
+        };
+        if leaving.maximized_window.is_some() || entering.maximized_window.is_some() {
+            return Ok(());
+        }
+        // A keyboard transition is still the owner of these HWNDs until it finishes.
+        if leaving
+            .windows_on_show()
+            .into_iter()
+            .chain(entering.windows_on_show())
+            .any(|window| {
+                transition::is_entering(window.hwnd)
+                    || transition::is_exiting(window.hwnd)
+                    || crate::live_resize::is_dragging(window.hwnd)
+            })
+        {
+            return Ok(());
+        }
+        let outgoing = preview_windows(leaving, clip, false);
+        let incoming = preview_windows(entering, clip, true);
+        let mut prepared = Vec::new();
+        let entry_offset = -clip.bottom * sign;
+        for (hwnd, rect) in incoming {
+            // Stage the real surface off-screen while it is still cloaked.
+            if WindowsApi::complete_workspace_slide(hwnd, &shifted(rect, entry_offset)).is_ok() {
+                prepared.push((hwnd, rect));
+            }
+        }
+
+        self.workspace_pan_token = self.workspace_pan_token.wrapping_add(1);
+        self.workspace_pan = Some(WorkspacePan {
+            monitor: self.focused_monitor_idx(),
+            source,
+            target,
+            token: self.workspace_pan_token,
+            foreground: WindowsApi::foreground_window().ok(),
+            top_bar,
+            clip,
+            motion: Motion {
+                height: clip.bottom,
+                sign,
+                distance: 0.0,
+            },
+            release: ReleaseMotion::new(first_t),
+            outgoing,
+            incoming: prepared,
+            settling: None,
+        });
+        let pan = self
+            .workspace_pan
+            .as_ref()
+            .expect("workspace pan was just installed");
+        for &(hwnd, _) in pan.outgoing.iter().chain(&pan.incoming) {
+            crate::animation::native_dispatcher::NativeDispatcher::cancel_movement(hwnd);
+            crate::border_manager::set_held(hwnd, true);
+        }
+        for &(hwnd, _) in &pan.incoming {
+            Window { hwnd }.restore_real(false);
+        }
+        pan.keep_bar_in_front();
+        tracing::debug!(source, target, "interactive workspace preview started");
+        Ok(())
+    }
+
+    pub(crate) fn workspace_pan_move(
+        &mut self,
+        dy: f64,
+        t: f64,
+        pressure: Option<f64>,
+    ) -> eyre::Result<()> {
+        let Some(pan) = self.workspace_pan.as_ref() else {
+            return Ok(());
+        };
+        if !pan.matches(self) {
+            return self.cancel_workspace_pan();
+        }
+        let Some(pan) = self
+            .workspace_pan
+            .as_mut()
+            .filter(|pan| pan.settling.is_none())
+        else {
+            return Ok(());
+        };
+        let delta = pan.motion.push(dy);
+        pan.release.record(t, delta, pressure);
+        pan.keep_bar_in_front();
+        native_frame::follow_pan(pan.positions(pan.motion.offset()));
+        Ok(())
+    }
+
+    pub(crate) fn workspace_pan_release(&mut self) -> eyre::Result<()> {
+        let Some(pan) = self
+            .workspace_pan
+            .as_mut()
+            .filter(|pan| pan.settling.is_none())
+        else {
+            return Ok(());
+        };
+        let velocity = pan.release.velocity();
+        let commit = pan.motion.commit(velocity);
+        tracing::info!(
+            source = pan.source,
+            target = pan.target,
+            offset = pan.motion.offset(),
+            height = pan.motion.height,
+            velocity,
+            commit,
+            "interactive workspace gesture released"
+        );
+        pan.settling = Some(commit);
+        pan.keep_bar_in_front();
+        let from = pan.motion.offset();
+        let to = if commit {
+            pan.motion.height * pan.motion.sign
+        } else {
+            0
+        };
+        let duration = crate::animation::workspace_transition_duration();
+        let fraction = f64::from((to - from).abs()) / f64::from(pan.motion.height);
+        let duration = duration
+            .mul_f64(fraction.sqrt().max(0.40))
+            .clamp(Duration::from_millis(40), Duration::from_millis(220));
+        let positions = pan
+            .positions(from)
+            .into_iter()
+            .zip(pan.positions(to))
+            .map(|((hwnd, from), (_, to))| PanLanding {
+                hwnd,
+                from,
+                to,
+                layout: to,
+            })
+            .collect();
+        let token = pan.token;
+        native_frame::settle_workspace_pan(positions, duration, move || {
+            if let Some(wm) = MANAGER.get().and_then(Weak::upgrade)
+                && let Err(error) = wm.lock().finish_workspace_pan(token)
+            {
+                tracing::warn!("failed to finish interactive workspace transition: {error}");
+            }
+        });
+        Ok(())
+    }
+
+    pub(crate) fn cancel_workspace_pan(&mut self) -> eyre::Result<()> {
+        self.finish_active_workspace_pan(false)
+    }
+
+    pub(crate) fn interrupt_workspace_pan_for_gesture(&mut self) -> eyre::Result<()> {
+        let commit = self
+            .workspace_pan
+            .as_ref()
+            .and_then(|pan| pan.settling)
+            .unwrap_or(false);
+        self.finish_active_workspace_pan(commit)
+    }
+
+    fn finish_workspace_pan(&mut self, token: u64) -> eyre::Result<()> {
+        if let Some(pan) = self.workspace_pan.as_ref().filter(|pan| pan.token == token) {
+            let commit = pan.settling.unwrap_or(false);
+            self.finish_active_workspace_pan(commit)?;
+        }
+        Ok(())
+    }
+
+    fn finish_active_workspace_pan(&mut self, commit: bool) -> eyre::Result<()> {
+        let Some(pan) = self.workspace_pan.take() else {
+            return Ok(());
+        };
+        native_frame::cancel_pan();
+        // Moving the foreground HWND off-screen can itself cause a focus
+        // notification. Only the originating workspace and an explicit
+        // interruption can invalidate the release decision.
+        let commit = commit && pan.matches(self);
+        if commit {
+            transition::remember_departure(pan.outgoing.iter().map(|&(hwnd, _)| hwnd));
+            // Preserve the old hotkey behavior, but only once the change is committed.
+            if let Err(error) = self.minimize_floats_before_switch(pan.target) {
+                tracing::warn!("could not minimize an outgoing floating window: {error}");
+            }
+        }
+        let (hidden, visible) = if commit {
+            (&pan.outgoing, &pan.incoming)
+        } else {
+            (&pan.incoming, &pan.outgoing)
+        };
+        for &(hwnd, _) in hidden {
+            if WindowsApi::is_window(hwnd) && !WindowsApi::is_iconic(hwnd) {
+                Window { hwnd }.hide();
+            }
+        }
+        for &(hwnd, rect) in hidden.iter().chain(visible) {
+            if WindowsApi::is_window(hwnd) && !WindowsApi::is_iconic(hwnd) {
+                let _ = WindowsApi::complete_workspace_slide(hwnd, &rect);
+            }
+            crate::border_manager::set_held(hwnd, false);
+        }
+        let handoff = if commit {
+            let _in_place = crate::live_resize::InPlace::new();
+            let focus = self.focus_workspace_towards(pan.target, None, |_| {});
+            self.update_known_hwnds();
+            let direction = if pan.motion.sign < 0 {
+                CycleDirection::Next
+            } else {
+                CycleDirection::Previous
+            };
+            let published = crate::notify_subscribers(
+                Notification {
+                    event: NotificationEvent::Socket(SocketMessage::CycleFocusWorkspace(direction)),
+                    state: State::from(self.as_ref()),
+                },
+                true,
+            );
+            focus.and(published)
+        } else {
+            Ok(())
+        };
+        // Converge client painting with the final hit-test geometry once at rest.
+        for &(hwnd, _) in visible {
+            WindowsApi::invalidate_window_surface(hwnd);
+        }
+        crate::border_manager::send_force_update();
+        crate::transparency_manager::send_notification();
+        crate::stackbar_manager::send_notification();
+        pan.keep_bar_in_front();
+        tracing::info!(
+            source = pan.source,
+            target = pan.target,
+            commit,
+            "interactive workspace preview completed"
+        );
+        handoff
+    }
+
+    // Self-generated show/uncloak notifications never get to decide the workspace.
+    // Interrupt for actual activation or structural change and then let normal handling run.
+    pub(crate) fn workspace_pan_event(
+        &mut self,
+        event: crate::window_manager_event::WindowManagerEvent,
+    ) -> eyre::Result<bool> {
+        use crate::window_manager_event::WindowManagerEvent::*;
+        let Some(pan) = self.workspace_pan.as_ref() else {
+            return Ok(false);
+        };
+        let hwnd = event.hwnd();
+        let preview = pan.incoming.iter().any(|&(id, _)| id == hwnd);
+        let participating = preview || pan.outgoing.iter().any(|&(id, _)| id == hwnd);
+        match event {
+            Show(..) | Uncloak(..) if preview => return Ok(true),
+            FocusChange(..) => {
+                let foreground = WindowsApi::foreground_window().ok();
+                if foreground == Some(hwnd)
+                    && foreground != pan.foreground
+                    && WindowsApi::mouse_button_is_down()
+                {
+                    tracing::info!(
+                        "interactive workspace preview interrupted by a mouse focus change"
+                    );
+                    self.cancel_workspace_pan()?;
+                } else {
+                    // Ignore transient focus caused by the preview itself;
+                    // the shell switcher has its own explicit interruption.
+                    return Ok(true);
+                }
+            }
+            event
+                if participating
+                    && match event {
+                        Destroy(..) => !WindowsApi::is_window(hwnd),
+                        Hide(..) => !WindowsApi::is_window_visible(hwnd),
+                        Minimize(..) => WindowsApi::is_iconic(hwnd),
+                        Maximize(..) => WindowsApi::is_zoomed(hwnd),
+                        Unmanage(..) => true,
+                        _ => false,
+                    } =>
+            {
+                tracing::info!(
+                    event = event.title(),
+                    "interactive workspace window changed"
+                );
+                self.cancel_workspace_pan()?;
+            }
+            MoveResizeStart(..) => self.cancel_workspace_pan()?,
+            _ => {}
+        }
+        Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identify_only_the_reserved_top_bar_not_windows_or_popups() {
+        let monitor = Rect {
+            left: 0,
+            top: 0,
+            right: 3120,
+            bottom: 2080,
+        };
+        let area = Rect {
+            top: 68,
+            bottom: 2012,
+            ..monitor
+        };
+        let bar = Rect {
+            bottom: 68,
+            ..monitor
+        };
+        assert!(matches_top_appbar(bar, monitor, area));
+        assert!(!matches_top_appbar(bar, monitor, monitor));
+        assert!(!matches_top_appbar(
+            Rect { right: 400, ..bar },
+            monitor,
+            area
+        ));
+        assert!(!matches_top_appbar(Rect { top: 70, ..bar }, monitor, area));
+    }
+
+    #[test]
+    fn motion_reverses_before_release_and_commit_uses_the_remaining_distance() {
+        let mut motion = Motion {
+            height: 1600,
+            sign: -1,
+            distance: 0.0,
+        };
+        motion.push(-2.4);
+        assert_eq!(motion.offset(), -960);
+        assert!(motion.commit(0.0));
+        motion.push(1.0);
+        assert_eq!(motion.offset(), -560);
+        assert!(!motion.commit(0.0));
+        motion.push(2.0);
+        assert_eq!(motion.offset(), 0);
+        motion.push(-0.5);
+        assert_eq!(motion.offset(), -200);
+    }
+
+    #[test]
+    fn workspace_pan_flick_can_commit_below_half_and_reversal_can_cancel() {
+        for sign in [-1, 1] {
+            let mut motion = Motion {
+                height: 1600,
+                sign,
+                distance: 0.0,
+            };
+            let mut release = ReleaseMotion::new(Some(0.0));
+            let forward = f64::from(sign);
+            let delta = motion.push(forward * 0.8);
+            release.record(55.0, delta, Some(0.3));
+            assert_eq!(motion.distance, 320.0);
+            assert!(!motion.commit(0.0));
+            assert!(motion.commit(release.velocity()));
+            let delta = motion.push(-forward * 0.2);
+            release.record(70.0, delta, Some(0.3));
+            assert!(!motion.commit(release.velocity()));
+        }
+    }
+
+    #[test]
+    fn workspace_pan_pressure_can_break_a_close_release_decision() {
+        let motion = Motion {
+            height: 1600,
+            sign: 1,
+            distance: 480.0,
+        };
+        let mut light = ReleaseMotion::new(Some(0.0));
+        let mut firm = ReleaseMotion::new(Some(0.0));
+        light.record(100.0, 90.0, None);
+        firm.record(100.0, 90.0, Some(0.8));
+        assert!(!motion.commit(light.velocity()));
+        assert!(motion.commit(firm.velocity()));
+    }
+
+    #[test]
+    fn workspace_pan_commits_after_release_despite_unrelated_show_event() {
+        use crate::window_manager_event::WindowManagerEvent;
+        use crate::winevent::WinEvent;
+
+        let (_, receiver) = crossbeam_channel::bounded(1);
+        let socket =
+            std::path::PathBuf::from(format!("workspace-pan-{}.sock", uuid::Uuid::new_v4()));
+        let clip = Rect {
+            left: 0,
+            top: 0,
+            right: 1600,
+            bottom: 1000,
+        };
+        let mut wm = WindowManager::new(receiver, Some(socket.clone())).unwrap();
+        let mut monitor = crate::monitor::new(
+            0,
+            clip,
+            clip,
+            "Test".into(),
+            "Test".into(),
+            "Test".into(),
+            None,
+        );
+        monitor.focus_workspace(1).unwrap();
+        monitor.focus_workspace(0).unwrap();
+        wm.monitors_mut().push_back(monitor);
+        wm.workspace_pan = Some(WorkspacePan {
+            monitor: 0,
+            source: 0,
+            target: 1,
+            token: 1,
+            clip,
+            foreground: None,
+            top_bar: None,
+            motion: Motion {
+                height: clip.bottom,
+                sign: -1,
+                distance: 760.0,
+            },
+            release: ReleaseMotion::new(None),
+            outgoing: vec![],
+            incoming: vec![],
+            settling: None,
+        });
+
+        assert!(
+            !wm.workspace_pan_event(WindowManagerEvent::Show(
+                WinEvent::ObjectShow,
+                Window { hwnd: 0 },
+            ))
+            .unwrap()
+        );
+        assert_eq!(wm.focused_workspace_idx().unwrap(), 0);
+        wm.workspace_pan_release().unwrap();
+        assert_eq!(wm.focused_workspace_idx().unwrap(), 0);
+        wm.finish_workspace_pan(1).unwrap();
+        assert_eq!(wm.focused_workspace_idx().unwrap(), 1);
+        assert!(wm.workspace_pan.is_none());
+        drop(wm);
+        std::fs::remove_file(socket).unwrap();
+    }
+
+    #[test]
+    fn preview_moves_both_workspaces_together_without_resizing_windows() {
+        let rect = Rect {
+            left: 20,
+            top: 30,
+            right: 700,
+            bottom: 600,
+        };
+        let mut pan = WorkspacePan {
+            monitor: 0,
+            source: 0,
+            target: 1,
+            token: 1,
+            clip: rect,
+            foreground: None,
+            top_bar: None,
+            motion: Motion {
+                height: 1000,
+                sign: 1,
+                distance: 0.0,
+            },
+            release: ReleaseMotion::new(None),
+            outgoing: vec![(11, rect)],
+            incoming: vec![(22, rect)],
+            settling: None,
+        };
+        pan.motion.push(2.0);
+        let positions = pan.positions(pan.motion.offset());
+        assert_eq!(
+            positions,
+            vec![(11, shifted(rect, 500)), (22, shifted(rect, -500))]
+        );
+        assert!(pan.motion.commit(0.0));
+        pan.outgoing.clear();
+        assert_eq!(pan.positions(1000), vec![(22, rect)]);
+    }
+}
