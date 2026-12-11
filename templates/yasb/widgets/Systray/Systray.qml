@@ -33,7 +33,7 @@ Item {
         property list<string> moreProcesses: [
             "PCManagerTray", "PixPin", "wallpaper32", "wallpaper64", "Ditto",
             "ControlCenterTrayUI", "DisplayMagician", "thide", "PrivateScreenCast",
-            "QuickLook", "SRR", "tailscale-ipn", "Mouser"
+            "QuickLook", "SRR", "tailscale-ipn", "Mouser", "FluentSearch", "eudic", "yasb"
         ]
         property list<string> moreIconGuids: ["6da68f06-00f1-4e6e-8158-7f1ffd4f9db9"]
         property bool tooltip: true
@@ -493,10 +493,12 @@ Item {
         id: trayGrid
 
         required property var icons
+        property bool includeMoreToggle: false
         readonly property int count: repeater.count
+        readonly property bool showMoreToggle: includeMoreToggle && more.count > 0
 
         width: popup.gridWidth
-        height: Math.ceil(count / popup.columns) * popup.cell
+        height: Math.ceil((count + (showMoreToggle ? 1 : 0)) / popup.columns) * popup.cell
         keys: [systray.mimeType]
         onDropped: drop => systray.dropIcon(drop, repeater, trayGrid)
 
@@ -514,6 +516,44 @@ Item {
                     hoverColor: Qt.rgba(1, 1, 1, 0.14)
                 }
             }
+
+            Item {
+                id: moreToggle
+
+                objectName: "trayMoreToggle"
+                visible: trayGrid.showMoreToggle
+                width: popup.cell
+                height: popup.cell
+                activeFocusOnTab: true
+                Accessible.role: Accessible.Button
+                Accessible.name: popup.moreExpanded ? "收起更多托盘图标" : "展开更多托盘图标"
+                Accessible.onPressAction: popup.moreExpanded = !popup.moreExpanded
+                Keys.onSpacePressed: popup.moreExpanded = !popup.moreExpanded
+                Keys.onReturnPressed: popup.moreExpanded = !popup.moreExpanded
+
+                Rectangle {
+                    anchors.fill: parent
+                    radius: 9
+                    color: moreHover.hovered || moreToggle.activeFocus ? Qt.rgba(1, 1, 1, 0.14) : "transparent"
+                }
+
+                Text {
+                    anchors.centerIn: parent
+                    text: "\ue712"
+                    font: systray.settings.font
+                    color: systray.settings.popupTextColor
+                }
+
+                HoverHandler {
+                    id: moreHover
+
+                    cursorShape: Qt.PointingHandCursor
+                }
+
+                TapHandler {
+                    onTapped: popup.moreExpanded = !popup.moreExpanded
+                }
+            }
         }
     }
 
@@ -522,11 +562,13 @@ Item {
 
         property real reveal: 0
         property bool moreExpanded: false
+        readonly property bool showMore: moreExpanded && more.count > 0
         readonly property int iconCount: primary.count + more.count
         // The 2.0.9 Cosmic Bar tray uses 54px buttons with 20px icons inside.
         readonly property int iconPadding: 17
         readonly property int cell: systray.settings.iconSize + 2 * iconPadding
-        readonly property int columns: Math.max(1, Math.min(systray.settings.iconsPerRow, Math.max(primary.count, more.count)))
+        readonly property int columns: Math.max(1, Math.min(systray.settings.iconsPerRow,
+            Math.max(primary.count + (primary.showMoreToggle ? 1 : 0), more.count)))
         readonly property int gridWidth: Math.max(120, columns * cell)
         // The previous popup had a 1px border and 12px of inner padding.
         readonly property int inset: 13
@@ -534,7 +576,7 @@ Item {
         objectName: "menu"
         title: "Systray"
         width: gridWidth + 2 * inset
-        height: (iconCount === 0 ? cell : primary.height + moreToggle.height + (moreExpanded ? more.height : 0)) + 2 * inset
+        height: (iconCount === 0 ? cell : primary.height + (showMore ? divider.height + more.height : 0)) + 2 * inset
         anchor: toggle
         font: systray.settings.popupFont
         theme: systray.theme
@@ -543,6 +585,10 @@ Item {
         pinned: systray.dragging || tray.menuOpen
         enter: NumberAnimation { target: popup; property: "reveal"; to: 1; duration: systray.settings.popupOpenDuration; easing.type: Easing.OutCubic }
         exit: NumberAnimation { target: popup; property: "reveal"; to: 0; duration: systray.settings.popupCloseDuration; easing.type: Easing.InCubic }
+        onHeightChanged: {
+            if (visible)
+                systray.placePopup()
+        }
         onVisibleChanged: {
             if (!visible) {
                 reveal = 0
@@ -575,58 +621,29 @@ Item {
                     id: primary
 
                     icons: tray.popupIcons
+                    includeMoreToggle: true
                 }
 
                 Item {
-                    id: moreToggle
+                    id: divider
 
-                    objectName: "trayMoreToggle"
+                    objectName: "trayMoreDivider"
                     width: popup.gridWidth
-                    height: more.count > 0 ? 32 : 0
-                    visible: more.count > 0
-                    Accessible.role: Accessible.Button
-                    Accessible.name: popup.moreExpanded ? "收起更多托盘图标" : "展开更多托盘图标"
-                    Accessible.onPressAction: popup.moreExpanded = !popup.moreExpanded
+                    height: 9
+                    visible: popup.showMore
 
                     Rectangle {
-                        anchors.fill: parent
-                        radius: 6
-                        color: moreHover.hovered ? systray.settings.hoveredColor : "transparent"
-                    }
-
-                    Label {
-                        anchors.left: parent.left
-                        anchors.leftMargin: 10
-                        anchors.verticalCenter: parent.verticalCenter
-                        text: "更多"
-                        font: systray.settings.popupFont
-                        color: systray.settings.popupTextColor
-                    }
-
-                    Label {
-                        anchors.right: parent.right
-                        anchors.rightMargin: 10
-                        anchors.verticalCenter: parent.verticalCenter
-                        text: popup.moreExpanded ? "\ue70e" : "\ue70d"
-                        font: systray.settings.font
-                        color: systray.settings.popupTextColor
-                    }
-
-                    HoverHandler {
-                        id: moreHover
-
-                        cursorShape: Qt.PointingHandCursor
-                    }
-
-                    TapHandler {
-                        onTapped: popup.moreExpanded = !popup.moreExpanded
+                        anchors.centerIn: parent
+                        width: parent.width
+                        height: 1
+                        color: systray.settings.popupBorderColor
                     }
                 }
 
                 TrayGrid {
                     id: more
 
-                    visible: popup.moreExpanded
+                    visible: popup.showMore
                     icons: tray.moreIcons
                 }
             }

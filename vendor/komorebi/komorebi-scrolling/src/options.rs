@@ -61,6 +61,8 @@ pub struct Options {
     pub center_focused_column: CenterFocusedColumn,
     /// Centre a lone column, whatever `center_focused_column` says.
     pub always_center_single_column: bool,
+    /// Bring earlier columns back into view when a removal exposes the end of the strip.
+    pub fill_viewport_after_removal: bool,
     /// The heights that cycling through preset heights steps between, in order, each a share of
     /// the height of the column once the gaps between its tiles are taken out.
     pub preset_heights: Vec<f64>,
@@ -81,6 +83,7 @@ impl Default for Options {
             ],
             center_focused_column: CenterFocusedColumn::Never,
             always_center_single_column: false,
+            fill_viewport_after_removal: false,
             preset_heights: vec![1.0 / 3.0, 0.5, 2.0 / 3.0],
             minimum_tile_height: 0,
         }

@@ -30,7 +30,8 @@ Item {
     component Settings: QtObject {
         required property Theme theme
 
-        property bool hideEmpty: true
+        property bool hideEmpty: false
+        property string emptyLabel: "未播放"
         // The album art on the bar, in a circle; the icon glyph, in iconFont, shows while there is none
         property bool showThumbnail: true
         property int thumbnailSize: 28
@@ -163,12 +164,12 @@ Item {
 
     readonly property bool shown: !settings.hideEmpty || player.available
 
-    implicitWidth: settings.barWidth
-    implicitHeight: settings.barHeight
+    implicitWidth: shown ? settings.barWidth : 0
+    implicitHeight: shown ? settings.barHeight : 0
     activeFocusOnTab: shown
     Accessible.ignored: !shown
     Accessible.role: Accessible.Button
-    Accessible.name: player.available ? `${player.appName}: ${player.title}` : "Nothing playing"
+    Accessible.name: player.available ? `${player.appName}: ${player.title}` : settings.emptyLabel
     Accessible.onPressAction: togglePopup()
     Keys.onReturnPressed: togglePopup()
     Keys.onSpacePressed: togglePopup()
@@ -226,7 +227,7 @@ Item {
             y: Math.round((parent.height - height) / 2)
             width: media.settings.thumbnailSize
             height: media.settings.thumbnailSize
-            visible: media.settings.showThumbnail && thumbnail.status === Image.Ready
+            visible: player.available && media.settings.showThumbnail && thumbnail.status === Image.Ready
             layer.enabled: visible
             layer.effect: MultiEffect {
                 maskEnabled: true
@@ -268,14 +269,13 @@ Item {
         Column {
             anchors.verticalCenter: parent.verticalCenter
             width: Math.max(0, row.width - media.settings.thumbnailSize - row.spacing)
-            visible: player.available
 
             Label {
                 width: parent.width
-                text: player.title || player.appName
+                text: player.available ? player.title || player.appName : media.settings.emptyLabel
                 textFormat: Text.PlainText
                 elide: Text.ElideRight
-                color: media.settings.textColor
+                color: player.available ? media.settings.textColor : media.theme.colors.textSecondary
                 font.pixelSize: 13
                 font.weight: Font.DemiBold
             }

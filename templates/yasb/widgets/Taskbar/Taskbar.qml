@@ -19,7 +19,7 @@ Item {
         required property Theme theme
 
         // One button per app holding all its windows, or one per window
-        property bool grouping: true
+        property bool grouping: false
         // The number of windows on a grouped button, from two
         property bool showCount: true
         // The running-window indicator along each button's edge
@@ -226,18 +226,13 @@ Item {
     property var buttons: []
     property var rightKeys: []
     property var columnSlots: []
-    // Captured on entry. The slot remains centred on this width while its
-    // left section grows towards the left and its right section grows right.
-    property var dividerAnchor: null
+    // Decide whether to split the sections when entering a workspace.
+    property bool splitSections: false
 
     function windowGroup(button): int {
         if (button.windows.length === 0)
             return 2
         return button.windows.every(window => window.minimized) ? 1 : 0
-    }
-
-    function buttonSpan(button): real {
-        return (lengths[button.key] || (settings.iconSize + 2 * settings.buttonPadding)) + settings.spacing
     }
 
     function orderScrollingButtons(opened, freshWorkspace): var {
@@ -300,11 +295,7 @@ Item {
             if (focused !== null)
                 opened.unshift(focused)
             right.push(...minimized, ...unused)
-            dividerAnchor = opened.length > 0 && minimized.length > 0 ? {
-                leftSpan: opened.reduce((span, button) => span + buttonSpan(button), 0),
-                extent: opened.concat(right).reduce((span, button) => span + buttonSpan(button), 0)
-                    + settings.sectionSpacing - settings.spacing
-            } : null
+            splitSections = opened.length > 0 && minimized.length > 0
             presentedWorkspace = workspaceKey
         } else {
             // Existing entries keep their side across floating/minimized
@@ -363,7 +354,7 @@ Item {
         presentButtons()
     }
 
-    readonly property bool showGroupDivider: dividerAnchor !== null && buttons.length > 0 && draggedKey === ""
+    readonly property bool showGroupDivider: layout.dividerAt !== null && draggedKey === ""
 
     readonly property var buttonsByKey: {
         const byKey = {}
@@ -395,23 +386,24 @@ Item {
             : firstRight === -1 ? placed.length : firstRight
         let offset = 0
         let leftSpan = 0
+        let dividerAt = null
         for (let i = 0; i < placed.length; ++i) {
-            if (dividerAnchor !== null && i === leftCount)
-                offset += settings.sectionSpacing
             const key = placed[i]
-            at[key] = offset
             const length = lengths[key] ?? 0
+            if (splitSections && i >= leftCount && leftSpan > 0 && length > 0 && dividerAt === null) {
+                dividerAt = offset + (settings.sectionSpacing - settings.spacing) / 2
+                offset += settings.sectionSpacing
+            }
+            at[key] = offset
             // A button shrinking away takes its gap with it
             offset += length > 0 ? length + settings.spacing : 0
             if (i < leftCount)
                 leftSpan = offset
         }
-        if (dividerAnchor !== null && leftCount === placed.length)
-            offset += settings.sectionSpacing
         return {
             offsets: at,
             extent: Math.max(0, offset - settings.spacing),
-            origin: dividerAnchor === null ? 0 : dividerAnchor.leftSpan - leftSpan,
+            dividerAt: dividerAt,
             leftCount: leftCount
         }
     }
@@ -634,9 +626,8 @@ Item {
         z: -1
     }
 
-    readonly property real centeringExtent: dividerAnchor?.extent ?? shownExtent
-    implicitWidth: !shown ? 0 : vertical ? bar.width : centeringExtent
-    implicitHeight: !shown ? 0 : vertical ? centeringExtent : settings.iconSize + 12
+    implicitWidth: !shown ? 0 : vertical ? bar.width : shownExtent
+    implicitHeight: !shown ? 0 : vertical ? shownExtent : settings.iconSize + 12
 
     KomorebiWorkspacesModel {
         id: workspaceModel
@@ -1039,14 +1030,11 @@ Item {
         // The buttons shown, without those shrinking away
         readonly property int count: taskbar.buttons.length
 
-        width: taskbar.vertical ? taskbar.width : taskbar.extent
-        height: taskbar.vertical ? taskbar.extent : taskbar.height
-        x: taskbar.vertical ? 0 : taskbar.layout.origin
-        y: taskbar.vertical ? taskbar.layout.origin : 0
+        width: taskbar.vertical ? taskbar.width : taskbar.shownExtent
+        height: taskbar.vertical ? taskbar.shownExtent : taskbar.height
 
         Rectangle {
-            readonly property real along: (taskbar.dividerAnchor?.leftSpan ?? 0) - taskbar.layout.origin
-                + (taskbar.settings.sectionSpacing - taskbar.settings.spacing) / 2
+            readonly property real along: taskbar.layout.dividerAt ?? 0
             visible: taskbar.showGroupDivider
             x: taskbar.vertical ? Math.round((parent.width - width) / 2) : Math.round(along)
             y: taskbar.vertical ? Math.round(along) : Math.round((parent.height - height) / 2)

@@ -472,10 +472,13 @@ impl<K: Clone + Eq> ScrollingSpace<K> {
     /// When it is the only tile in its column, the column goes:
     ///
     /// * A column to the left of the active one goes without the active column moving.
-    /// * A column to the right of it goes without anything else changing.
+    /// * A column to the right of it goes without changing focus.
     /// * If the active column goes, focus returns to the column it was opened next to if nothing
     ///   has changed focus since, with the viewport as it was. Otherwise the column to its right
     ///   becomes active, or the last column if there is none, with the viewport where it was.
+    ///
+    /// With [`Options::fill_viewport_after_removal`], bring earlier columns back into view if the
+    /// removal leaves the viewport past the new right edge.
     pub fn remove_column(&mut self, id: &K) -> bool {
         let Some(index) = self.position(id) else {
             return false;
@@ -519,7 +522,10 @@ impl<K: Clone + Eq> ScrollingSpace<K> {
         if index < self.active {
             self.active -= 1;
             self.return_to = None;
-        } else if was_active {
+            return true;
+        }
+
+        if was_active {
             self.restore_x = None;
 
             match self.return_to.take() {
@@ -534,6 +540,15 @@ impl<K: Clone + Eq> ScrollingSpace<K> {
             }
 
             self.reveal(None);
+        }
+
+        if self.options.fill_viewport_after_removal
+            && !self.centers_focused_column()
+            && !self.columns[self.active].fullscreen
+        {
+            let geometry = self.geometry();
+            let (_, end) = self.view_range(&geometry);
+            self.active_x = self.active_x.max(geometry.xs[self.active] - end);
         }
 
         true

@@ -383,6 +383,54 @@ fn closing_the_last_column_focuses_the_one_before_it() {
 }
 
 #[test]
+fn closing_the_rightmost_column_at_the_end_brings_the_previous_column_back() {
+    let options = Options {
+        fill_viewport_after_removal: true,
+        ..options(0.5)
+    };
+    for focused in [1, 2] {
+        let mut space = strip(options.clone(), 3);
+        space.begin_pan();
+        space.pan_end(0.0).unwrap();
+        space.focus(&focused);
+        assert_eq!(rect(&space, 1).x, 0);
+        assert_eq!(rect(&space, 2).right(), VIEW.width);
+
+        space.remove_column(&2);
+
+        assert_eq!(space.active_id(), Some(&1));
+        assert_eq!(rect(&space, 0).x, 0);
+        assert_eq!(rect(&space, 1).right(), VIEW.width);
+
+        space.add_column(2, None, None, true);
+        assert_eq!(space.active_id(), Some(&2));
+        assert_eq!(rect(&space, 2).right(), VIEW.width);
+        space.remove_column(&2);
+        assert_eq!(space.active_id(), Some(&1));
+        assert_eq!(rect(&space, 0).x, 0);
+        assert_eq!(rect(&space, 1).right(), VIEW.width);
+    }
+}
+
+#[test]
+fn closing_a_column_that_does_not_leave_a_gap_preserves_the_viewport() {
+    let options = Options {
+        fill_viewport_after_removal: true,
+        ..options(0.5)
+    };
+    let mut space = strip(options, 5);
+    space.focus(&1);
+    let offset = space.view_offset();
+    let before = rect(&space, 1);
+
+    space.remove_column(&4);
+
+    assert_eq!(space.active_id(), Some(&1));
+    assert_eq!(space.view_offset(), offset);
+    assert_eq!(rect(&space, 1), before);
+}
+
+#[test]
 fn closing_every_column_leaves_an_empty_strip_that_can_be_used_again() {
     let mut space = strip(options(0.5), 3);
 

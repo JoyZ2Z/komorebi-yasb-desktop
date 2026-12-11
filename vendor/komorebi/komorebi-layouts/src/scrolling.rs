@@ -108,6 +108,7 @@ pub fn scrolling_options(layout_options: Option<LayoutOptions>) -> Options {
     Options {
         default_width: ColumnWidth::Proportion(1.0 / columns as f64),
         center_focused_column: centering.into(),
+        fill_viewport_after_removal: true,
         minimum_tile_height: MINIMUM_WINDOW_HEIGHT,
         ..Options::default()
     }
