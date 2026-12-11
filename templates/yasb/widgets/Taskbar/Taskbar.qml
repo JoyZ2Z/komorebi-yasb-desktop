@@ -155,6 +155,7 @@ Item {
         return new Set(activeWorkspaceWindows.filter(hwnd => !tiled.has(hwnd)))
     }
     readonly property var columnOrder: scrolling ? tiledWorkspaceWindows : []
+    readonly property var viewportHwnds: new Set(tiledWorkspaceModel.viewportHwnds)
 
     // Native window data can change several times while Komorebi switches workspaces.
     readonly property var availableButtons: {
@@ -606,6 +607,7 @@ Item {
         id: tiledWorkspaceModel
         screenName: taskbar.bar.screenName
         appIcons: ({ enabledActive: true, hideFloating: true, hideDuplicates: false })
+        trackViewport: true
     }
 
     // Wait for the old windows to cloak and the new windows to publish their state before showing the result.
@@ -1010,6 +1012,40 @@ Item {
             width: taskbar.vertical ? 16 : 1
             height: taskbar.vertical ? 1 : 16
             color: taskbar.theme.colors.border
+        }
+
+        Rectangle {
+            id: viewportLine
+            objectName: "scrollingViewportIndicator"
+
+            readonly property rect span: {
+                if (!taskbar.scrolling || taskbar.vertical || !taskbar.viewportHwnds.size)
+                    return Qt.rect(0, 0, 0, 0)
+
+                const tickWidth = Math.min(16, taskbar.settings.iconSize)
+                const inset = taskbar.settings.buttonPadding + (taskbar.settings.iconSize - tickWidth) / 2
+                let first = Infinity
+                let last = -Infinity
+                for (const entry of taskbar.buttons) {
+                    const offset = taskbar.offsets[entry.key]
+                    if (offset === undefined || !entry.windows.some(window =>
+                        !window.minimized && taskbar.viewportHwnds.has(window.hwnd)))
+                        continue
+                    first = Math.min(first, offset + inset)
+                    last = Math.max(last, offset + inset + tickWidth)
+                }
+                return last > first ? Qt.rect(first, 0, last - first, 2) : Qt.rect(0, 0, 0, 0)
+            }
+
+            visible: span.width > 0
+            x: span.x
+            anchors.bottom: parent.bottom
+            anchors.bottomMargin: 1
+            width: span.width
+            height: 2
+            radius: 1
+            z: 1
+            color: taskbar.theme.colors.accent
         }
 
         Repeater {

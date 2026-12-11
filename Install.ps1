@@ -24,6 +24,7 @@ if ($Root.Length -gt 140) { throw 'Use a short installation directory, preferabl
 . "$PSScriptRoot/scripts/Native.ps1"
 . "$PSScriptRoot/scripts/Dependencies.ps1"
 . "$PSScriptRoot/scripts/Profiles.ps1"
+. "$PSScriptRoot/scripts/Touchpad.ps1"
 $taskNames = @('Komorebi DWM','YASB Reborn')
 $shouldRegister = !$PrepareOnly -and !$BuildOnly
 if ($shouldRegister) {
@@ -43,6 +44,7 @@ $cache = Join-Path $parent 'KomoDesk-build-cache'
 $null = New-Item -ItemType Directory -Path "$stage/runtime/bin","$stage/profiles","$stage/scripts","$stage/yasb/app","$stage/fonts" -Force
 Copy-Item -LiteralPath "$PSScriptRoot/runtime/WorkspacePanTrial.ps1","$PSScriptRoot/runtime/TouchpadPan.cs","$PSScriptRoot/runtime/Start-Yasb.ps1","$PSScriptRoot/runtime/FocusScrollingColumn.ps1" -Destination "$stage/runtime"
 Copy-Item -LiteralPath "$PSScriptRoot/scripts/Native.ps1" -Destination "$stage/scripts"
+Copy-Item -LiteralPath "$PSScriptRoot/templates/windows-touchpad.json" -Destination "$stage/profiles"
 try {
     Write-DesktopProfiles $PSScriptRoot $stage $Root $LxMusicExe
     if (!$PrepareOnly) {
@@ -72,9 +74,9 @@ if (!$shouldRegister) {
 }
 
 Install-DesktopFonts "$Root/fonts"
-$touchpad = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\PrecisionTouchPad'
-$priorSlide = (Get-ItemProperty -LiteralPath $touchpad -Name FourFingerSlideEnabled -ErrorAction SilentlyContinue).FourFingerSlideEnabled
-[ordered]@{ FourFingerSlideEnabled=$priorSlide } |
+$touchpadSettings = Get-Content -LiteralPath "$Root/profiles/windows-touchpad.json" -Raw | ConvertFrom-Json -AsHashtable
+$previousTouchpad = Get-PortableTouchpadSettings $touchpadSettings.Keys
+[ordered]@{ Previous=$previousTouchpad; Applied=$touchpadSettings } |
     ConvertTo-Json | Set-Content -LiteralPath "$Root/previous-touchpad.json"
 
 $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
@@ -97,15 +99,20 @@ $yasbArgs = '{0} "{1}"' -f $prefix, (Join-Path $Root 'runtime/Start-Yasb.ps1')
 $komoAction = New-ScheduledTaskAction -Execute $pwshPath -Argument $komoArgs -WorkingDirectory "$Root/runtime"
 $yasbAction = New-ScheduledTaskAction -Execute $pwshPath -Argument $yasbArgs -WorkingDirectory "$Root/runtime"
 $registered = [Collections.Generic.List[string]]::new()
+$applyingTouchpad = $false
 try {
     $null = Register-ScheduledTask -TaskName $taskNames[0] -Action $komoAction -Trigger $trigger -Principal $principal -Settings $settings
     $registered.Add($taskNames[0])
     $null = Register-ScheduledTask -TaskName $taskNames[1] -Action $yasbAction -Trigger $trigger -Principal $principal -Settings $settings
     $registered.Add($taskNames[1])
-    if (!(Test-Path -LiteralPath $touchpad)) { $null = New-Item -Path $touchpad }
-    $null = New-ItemProperty -LiteralPath $touchpad -Name FourFingerSlideEnabled -Value 0 -PropertyType DWord -Force
+    $applyingTouchpad = $true
+    Set-PortableTouchpadSettings $touchpadSettings
 } catch {
-    foreach ($name in $registered) { Unregister-ScheduledTask -TaskName $name -Confirm:$false }
+    try {
+        if ($applyingTouchpad) { Set-PortableTouchpadSettings $previousTouchpad }
+    } finally {
+        foreach ($name in $registered) { Unregister-ScheduledTask -TaskName $name -Confirm:$false }
+    }
     throw
 }
 Write-Host "Installed at $Root"

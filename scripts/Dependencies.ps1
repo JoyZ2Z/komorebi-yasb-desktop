@@ -86,31 +86,51 @@ function Install-Hotkeys {
     Copy-Item -LiteralPath $exe.FullName -Destination $Destination
 }
 
+function Get-YasbPython {
+    param([string] $Cache, [string] $PythonExe)
+    if (!$PythonExe) {
+        Get-VerifiedDownload 'https://api.nuget.org/v3-flatcontainer/python/3.15.0/python.3.15.0.nupkg' "$Cache/python.zip" '2F59399A704F1B7078606ECA622992021FA4521058E25FDD09E55F8533F2A12E'
+        Expand-Archive -LiteralPath "$Cache/python.zip" -DestinationPath "$Cache/python" -Force
+        $PythonExe = Join-Path $Cache 'python/tools/python.exe'
+    }
+    & $PythonExe -c 'import struct, sys; assert sys.version_info[:2] == (3, 15) and struct.calcsize("P") == 8'
+    if ($LASTEXITCODE -ne 0) { throw 'YASB needs Python 3.15 x64.' }
+    (Resolve-Path -LiteralPath $PythonExe).Path
+}
+
 function Install-YasbRuntime {
     param([string] $Cache, [string] $Destination, [string] $Msi, [string] $PythonExe)
+    $patchDirectory = Join-Path $PSScriptRoot '../patches/yasb'
+    $PythonExe = Get-YasbPython $Cache $PythonExe
     if ($Msi) {
         $msiPath = (Resolve-Path -LiteralPath $Msi).Path
         if ((Get-FileHash -LiteralPath $msiPath).Hash -ne 'A867DBEA66508974F16EDC10636FEA8C2F7E6DD96C54BD2A87AD6341896B1119') {
             throw 'The MSI does not match the verified YASB 6c57d5f0 installer.'
         }
-        $adminTarget = Join-Path $Cache 'yasb-msi'
-        $null = New-Item -ItemType Directory -Path $adminTarget -Force
+        $adminTarget = Join-Path $Cache ('ym-' + [guid]::NewGuid().ToString('n').Substring(0,6))
+        $null = New-Item -ItemType Directory -Path $adminTarget
         $null = Invoke-HiddenProgram "$env:WINDIR/System32/msiexec.exe" @('/a',$msiPath,'/qn',"TARGETDIR=$adminTarget") -TimeoutMs 180000
         $yasb = Get-ChildItem -LiteralPath $adminTarget -Filter yasb.exe -Recurse -File | Select-Object -First 1
         if (!$yasb) { throw 'The MSI did not contain yasb.exe.' }
         Get-ChildItem -LiteralPath $yasb.DirectoryName -Force -Exclude '*.msi' | Copy-Item -Destination $Destination -Recurse
+        & $PythonExe "$PSScriptRoot/update-yasb-library.py" "$Destination/lib/library.zip" $patchDirectory
+        if ($LASTEXITCODE -ne 0) { throw 'Could not apply the Scrolling viewport patch to the frozen YASB app.' }
     } else {
         $sha = '6c57d5f04035bdf2ca7da714ce5ff43fac276882'
         Get-VerifiedDownload "https://codeload.github.com/amnweb/yasb/zip/$sha" "$Cache/yasb-src.zip" 'BC8CDAEBFE00C8C8D66593124BF3E3B61BB21B7C6A7D1B78B8E367CD9CA6B8DF'
         Expand-Archive -LiteralPath "$Cache/yasb-src.zip" -DestinationPath "$Cache/yasb-src" -Force
         $source = Join-Path $Cache "yasb-src/yasb-$sha"
-        if (!$PythonExe) {
-            Get-VerifiedDownload 'https://api.nuget.org/v3-flatcontainer/python/3.15.0/python.3.15.0.nupkg' "$Cache/python.zip" '2F59399A704F1B7078606ECA622992021FA4521058E25FDD09E55F8533F2A12E'
-            Expand-Archive -LiteralPath "$Cache/python.zip" -DestinationPath "$Cache/python" -Force
-            $PythonExe = Join-Path $Cache 'python/tools/python.exe'
+        $originalModules = [ordered]@{
+            'event_listener.py' = '236DC812D44DA1B9B6E48A630820AB23BAB1DD1038D4597486DE7F9A0D89ED24'
+            'workspaces.py' = 'A2064C2E006B91B99A14DBF7285071E1B2C26251981090EEF8952D7948718A1D'
         }
-        & $PythonExe -c 'import struct, sys; assert sys.version_info[:2] == (3, 15) and struct.calcsize("P") == 8'
-        if ($LASTEXITCODE -ne 0) { throw 'YASB needs Python 3.15 x64.' }
+        foreach ($module in $originalModules.Keys) {
+            $destinationModule = Join-Path $source "src/core/services/komorebi/$module"
+            if ((Get-FileHash -LiteralPath $destinationModule).Hash -ne $originalModules[$module]) {
+                throw "Unexpected upstream YASB module $module."
+            }
+            Copy-Item -LiteralPath "$patchDirectory/$module" -Destination $destinationModule -Force
+        }
         & $PythonExe -m venv "$Cache/yasb-venv"
         if ($LASTEXITCODE -ne 0) { throw 'Could not create the YASB build environment.' }
         $venvPython = Join-Path $Cache 'yasb-venv/Scripts/python.exe'

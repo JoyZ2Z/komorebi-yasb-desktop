@@ -34,6 +34,7 @@ use crate::window_manager::WindowManager;
 use crate::window_manager_event::WindowManagerEvent;
 use crate::windows_api::WindowsApi;
 use crate::winevent::WinEvent;
+use crate::workspace::Workspace;
 use crate::workspace::WorkspaceLayer;
 
 fn should_skip_focus_change(foreground_hwnd: Option<isize>, window_hwnd: isize) -> bool {
@@ -59,6 +60,19 @@ fn confirmed_switch_selection(
     !alt_down
         && foreground == Some(hwnd)
         && (native_switcher || (inactive_owner && !passive_transition))
+}
+
+fn reveal_current_scrolling_selection(
+    workspace: &Workspace,
+    hwnd: isize,
+    foreground: Option<isize>,
+) -> bool {
+    foreground == Some(hwnd)
+        && workspace.is_scrolling()
+        && workspace.tile
+        && workspace.monocle_container.is_none()
+        && workspace.maximized_window.is_none()
+        && workspace.container_idx_for_window(hwnd).is_some()
 }
 
 /// After a managed window is destroyed, Windows may promote no successor, leaving
@@ -261,6 +275,7 @@ impl WindowManager {
             self.switcher_active = false;
         }
 
+        let mut scroll_current_workspace = false;
         let switcher_target = if switcher_selected {
             let hwnd = event.hwnd();
             if !WindowsApi::is_window(hwnd) {
@@ -276,14 +291,23 @@ impl WindowManager {
                 && !event.window().is_miminized()
                 && event.window().is_cloaked().is_ok_and(|cloaked| !cloaked)
             {
-                // Keep ordinary focus on this workspace on the normal foreground path.
-                return Ok(());
+                // The foreground event itself can be the only confirmation of Alt+Tab.
+                // Let the normal Scrolling focus path reveal a tile on this workspace.
+                let foreground = WindowsApi::foreground_window().ok();
+                scroll_current_workspace = self.focused_workspace().is_ok_and(|workspace| {
+                    reveal_current_scrolling_selection(workspace, hwnd, foreground)
+                });
+                if !scroll_current_workspace {
+                    return Ok(());
+                }
+                None
+            } else {
+                known_owner.or_else(|| self.minimized_window_origin(hwnd))
             }
-            known_owner.or_else(|| self.minimized_window_origin(hwnd))
         } else {
             None
         };
-        if switcher_selected && switcher_target.is_none() {
+        if switcher_selected && switcher_target.is_none() && !scroll_current_workspace {
             return Ok(());
         }
 
@@ -492,7 +516,7 @@ impl WindowManager {
             WindowManagerEvent::FocusChange(_, window)
             | WindowManagerEvent::Show(_, window)
             | WindowManagerEvent::MoveResizeEnd(_, window)
-                if !reconciled_focus =>
+                if !reconciled_focus && !scroll_current_workspace =>
             {
                 if let Some(monitor_idx) = self.monitor_idx_from_window(window) {
                     // This is a hidden window apparently associated with COM support mechanisms (based
@@ -1365,6 +1389,10 @@ impl WindowManager {
 #[cfg(test)]
 mod switcher_workspace_tests {
     use super::confirmed_switch_selection;
+    use super::reveal_current_scrolling_selection;
+    use crate::DefaultLayout;
+    use crate::Layout;
+    use crate::Rect;
     use crate::Window;
     use crate::container::Container;
     use crate::workspace::{Workspace, WorkspaceLayer};
@@ -1414,6 +1442,44 @@ mod switcher_workspace_tests {
             true,
             false
         ));
+    }
+
+    #[test]
+    fn a_same_workspace_switcher_selection_reveals_the_offscreen_scrolling_tile() {
+        let foreground = 4;
+        let area = Rect {
+            left: 0,
+            top: 0,
+            right: 1200,
+            bottom: 800,
+        };
+        let mut workspace = Workspace {
+            layout: Layout::Default(DefaultLayout::Scrolling),
+            ..Workspace::default()
+        };
+        workspace.set_scrolling_columns(2);
+        for hwnd in 1..=foreground {
+            let mut container = Container::default();
+            container.add_window(Window::from(hwnd));
+            workspace.insert_container_at_idx(workspace.containers().len(), container);
+        }
+        workspace.focus_container(0);
+        workspace.layout_scrolling(&area, 0);
+        assert!(!workspace.scrolling_lefts()[3].2);
+        assert!(!reveal_current_scrolling_selection(&workspace, foreground, Some(2)));
+        assert!(reveal_current_scrolling_selection(&workspace, foreground, Some(foreground)));
+
+        workspace.focus_container_by_window(foreground).unwrap();
+        workspace.layout_scrolling(&area, 0);
+
+        assert_eq!(workspace.focused_container_idx(), 3);
+        assert_eq!(
+            workspace.scrolling_lefts().into_iter().filter(|tile| tile.2).map(|tile| tile.0)
+                .collect::<Vec<_>>(),
+            [3, 4]
+        );
+        workspace.tile = false;
+        assert!(!reveal_current_scrolling_selection(&workspace, foreground, Some(foreground)));
     }
 
     #[test]

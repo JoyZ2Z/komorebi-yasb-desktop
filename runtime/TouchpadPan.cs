@@ -21,6 +21,8 @@ internal static class TouchpadPan
     internal const uint DeviceInfo = 0x2000000b;
     internal const uint PreparsedData = 0x20000005;
     internal const uint RawInput = 0x10000003;
+    internal const int GestureContacts = 3;
+    // Retain the existing synchronization names for the launcher and rollback.
     private const string StopEvent = @"Local\KomorebiFourFingerPanStop";
 
     [STAThread]
@@ -154,23 +156,23 @@ internal sealed class InputWindow : NativeWindow, IDisposable
     private readonly IntPtr buffer = Marshal.AllocHGlobal(BufferSize);
     private readonly Dictionary<IntPtr, PrecisionPad> devices = new Dictionary<IntPtr, PrecisionPad>();
     private readonly PanStream stream = new PanStream();
-    private readonly FourFingerGesture gesture;
+    private readonly TouchpadGesture gesture;
     private readonly Stopwatch time = Stopwatch.StartNew();
     private readonly System.Windows.Forms.Timer timeout = new System.Windows.Forms.Timer { Interval = 1000 };
     private readonly string statusPath;
     private readonly bool probe;
     private IntPtr activeDevice;
-    private double lastFourFingerFrame;
-    private int frames, fourFingerFrames, horizontal, updates, ended, cancelled;
+    private double lastGestureFrame;
+    private int frames, gestureFrames, horizontal, updates, ended, cancelled;
 
     public InputWindow(string statusPath, bool probe)
     {
         this.statusPath = statusPath;
         this.probe = probe;
-        gesture = new FourFingerGesture(Emit);
+        gesture = new TouchpadGesture(Emit);
         timeout.Tick += delegate
         {
-            if (time.Elapsed.TotalMilliseconds - lastFourFingerFrame < 1800)
+            if (time.Elapsed.TotalMilliseconds - lastGestureFrame < 1800)
                 return;
             timeout.Stop();
             gesture.Reset();
@@ -178,7 +180,7 @@ internal sealed class InputWindow : NativeWindow, IDisposable
         };
         try
         {
-            CreateHandle(new CreateParams { Caption = "Komorebi four-finger Pan", Parent = new IntPtr(-3) });
+            CreateHandle(new CreateParams { Caption = "Komorebi three-finger Pan", Parent = new IntPtr(-3) });
             var registration = new[] { new TouchpadPan.Registration {
                 Page = TouchpadPan.Digitizer, Usage = TouchpadPan.Touchpad,
                 Flags = 0x100 | 0x2000, Window = Handle } };
@@ -273,11 +275,11 @@ internal sealed class InputWindow : NativeWindow, IDisposable
             if (!pad.Decode(IntPtr.Add(buffer, (int)HeaderSize + 8 + size * i), (uint)size, out frame))
                 continue;
             frames++;
-            if (frame.Count == 4)
+            if (frame.Count == TouchpadPan.GestureContacts)
             {
-                fourFingerFrames++;
+                gestureFrames++;
                 activeDevice = device;
-                lastFourFingerFrame = time.Elapsed.TotalMilliseconds;
+                lastGestureFrame = time.Elapsed.TotalMilliseconds;
                 if (!timeout.Enabled)
                     timeout.Start();
             }
@@ -309,9 +311,9 @@ internal sealed class InputWindow : NativeWindow, IDisposable
             if (pad != null)
                 compatible++;
         File.WriteAllText(statusPath, string.Format(CultureInfo.InvariantCulture,
-            "mode={0}\ncompatible_devices={1}\nframes={2}\nfour_finger_frames={3}\nhorizontal={4}\nmoves={5}\nended={6}\ncancelled={7}\nstream_error={8}\n",
-            probe ? "probe" : "live", compatible, frames, fourFingerFrames, horizontal,
-            updates, ended, cancelled, stream.LastError ?? ""));
+            "mode={0}\ncompatible_devices={1}\nframes={2}\ngesture_frames={3}\nhorizontal={4}\nmoves={5}\nended={6}\ncancelled={7}\nstream_error={8}\ngesture_contacts={9}\n",
+            probe ? "probe" : "live", compatible, frames, gestureFrames, horizontal,
+            updates, ended, cancelled, stream.LastError ?? "", TouchpadPan.GestureContacts));
     }
 
     public void Dispose()
@@ -516,7 +518,7 @@ internal sealed class PrecisionPad : IDisposable
     public void Dispose() { Marshal.FreeHGlobal(data); }
 }
 
-internal sealed class FourFingerGesture
+internal sealed class TouchpadGesture
 {
     private enum Phase { Waiting, Undecided, Horizontal, Vertical, Ignore }
     private readonly Action<string> emit;
@@ -525,18 +527,18 @@ internal sealed class FourFingerGesture
     private ushort lastScanTime;
     private double lastWallTime, elapsed, motionStart;
 
-    public FourFingerGesture(Action<string> emit) { this.emit = emit; }
+    public TouchpadGesture(Action<string> emit) { this.emit = emit; }
 
     private bool Tracking { get { return phase == Phase.Horizontal || phase == Phase.Vertical; } }
 
     public void Update(ContactFrame sample, double milliseconds)
     {
-        if (sample.Count != 4)
+        if (sample.Count != TouchpadPan.GestureContacts)
         {
             if (Tracking)
-                emit(sample.Count < 4 ? PanStream.End : PanStream.Cancel);
+                emit(sample.Count < TouchpadPan.GestureContacts ? PanStream.End : PanStream.Cancel);
             // Once a gesture ends, ignore its remaining fingers until they lift.
-            if (phase != Phase.Waiting || sample.Count > 4)
+            if (phase != Phase.Waiting || sample.Count > TouchpadPan.GestureContacts)
                 phase = sample.Count == 0 ? Phase.Waiting : Phase.Ignore;
             return;
         }
@@ -708,35 +710,49 @@ internal static class SystemTest
     public static int Run()
     {
         var output = new List<string>();
-        var g = new FourFingerGesture(output.Add);
-        g.Update(Frame(3, 0, 0, 7), 0);
-        g.Update(Frame(4, 1, 1, 15), 10);
-        g.Update(Frame(4, 1.29, 1, 15), 20);
-        g.Update(Frame(4, 1.41, 1.01, 15), 30);
-        g.Update(Frame(3, 1.41, 1, 7), 40);
-        g.Update(Frame(4, 2, 1, 15), 45);
+        var g = new TouchpadGesture(output.Add);
+        g.Update(Frame(2, 0, 0, 3), 0);
+        g.Update(Frame(3, 1, 1, 7), 10);
+        g.Update(Frame(3, 1.29, 1, 7), 20);
+        g.Update(Frame(3, 1.41, 1.01, 7), 30);
+        g.Update(Frame(2, 1.41, 1, 3), 40);
+        g.Update(Frame(3, 2, 1, 7), 45);
         g.Update(Frame(0, 0, 0, 0), 50);
         bool horizontal = output.Count == 5 && output[0] == PanStream.Begin &&
             output[1] == PanStream.Move(0, 0, 0, null) &&
             output[2].Contains("\"dx\":0.29000") && output[3].Contains("\"dx\":0.12000") && output[4] == PanStream.End;
         output.Clear();
-        g.Update(Frame(4, 1, 1, 15), 60);
-        var pressed = Frame(4, 1.01, 2, 15);
+        g.Update(Frame(3, 1, 1, 7), 60);
+        var pressed = Frame(3, 1.01, 2, 7);
         pressed.Pressure = 0.75;
-        pressed.PressureSamples = 4;
+        pressed.PressureSamples = 3;
         pressed.ScanTime = 80;
         g.Update(pressed, 70);
-        g.Update(Frame(4, 2, 2, 15), 80);
-        g.Update(Frame(4, 2, 1.6, 15), 85);
+        g.Update(Frame(3, 2, 2, 7), 80);
+        g.Update(Frame(3, 2, 1.6, 7), 85);
         g.Update(Frame(0, 0, 0, 0), 90);
         bool vertical = output.Count == 5 && output[0] == PanStream.Begin &&
             output[2] == PanStream.Move(0, 1, 8, 0.75) &&
             output[3].Contains("\"dy\":-0.40000") && output[4] == PanStream.End;
         output.Clear();
-        g.Update(Frame(4, 1, 1, 15), 100);
-        g.Update(Frame(4, 0.7, 1, 15), 110);
-        g.Update(Frame(4, 0.6, 1, 23), 120);
+        g.Update(Frame(3, 1, 1, 7), 100);
+        g.Update(Frame(3, 0.7, 1, 7), 110);
+        g.Update(Frame(3, 0.6, 1, 11), 120);
         bool cancelled = output.Count == 4 && output[2].Contains("\"dx\":-0.30000") && output[3] == PanStream.Cancel;
-        return horizontal && vertical && cancelled ? 0 : 1;
+        output.Clear();
+        g.Reset();
+        g.Update(Frame(4, 1, 1, 15), 130);
+        g.Update(Frame(4, 2, 1, 15), 140);
+        g.Update(Frame(3, 2, 2, 7), 150);
+        g.Update(Frame(3, 2, 3, 7), 160);
+        g.Update(Frame(0, 0, 0, 0), 170);
+        bool fourFingerIgnored = output.Count == 0;
+        g.Update(Frame(3, 1, 1, 7), 180);
+        g.Update(Frame(3, 1.3, 1, 7), 190);
+        g.Update(Frame(4, 1.4, 1, 15), 200);
+        g.Update(Frame(3, 2, 1, 7), 210);
+        g.Update(Frame(0, 0, 0, 0), 220);
+        bool extraFingerCancels = output.Count == 4 && output[3] == PanStream.Cancel;
+        return horizontal && vertical && cancelled && fourFingerIgnored && extraFingerCancels ? 0 : 1;
     }
 }

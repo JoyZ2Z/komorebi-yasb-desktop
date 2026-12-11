@@ -6,7 +6,10 @@ $rootPath = [IO.Path]::GetFullPath($Root)
 $runtime = Join-Path $rootPath runtime
 $log = Join-Path $rootPath 'previous-touchpad.json'
 if (!(Test-Path -LiteralPath $log)) { throw 'The installation record was not found.' }
-$previous = Get-Content -LiteralPath $log -Raw | ConvertFrom-Json
+. "$PSScriptRoot/scripts/Touchpad.ps1"
+$record = Get-Content -LiteralPath $log -Raw | ConvertFrom-Json -AsHashtable
+$previous = if ($record.Contains('Previous')) { $record.Previous } else { $record }
+$applied = if ($record.Contains('Applied')) { $record.Applied } else { @{ FourFingerSlideEnabled=0 } }
 $tasks = @(
     @{ Name='Komorebi DWM'; Script='WorkspacePanTrial.ps1' },
     @{ Name='YASB Reborn'; Script='Start-Yasb.ps1' }
@@ -31,13 +34,10 @@ $yasb = Get-Process -Name yasb -ErrorAction SilentlyContinue |
 if ($yasb) { Stop-Process -InputObject $yasb }
 & "$runtime/WorkspacePanTrial.ps1" -Mode Stop
 foreach ($task in $owned) { Unregister-ScheduledTask -InputObject $task -Confirm:$false }
-$touchpad = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\PrecisionTouchPad'
-$current = (Get-ItemProperty -LiteralPath $touchpad -Name FourFingerSlideEnabled -ErrorAction SilentlyContinue).FourFingerSlideEnabled
-if ($null -ne $current -and $current -eq 0) {
-    if ($null -eq $previous.FourFingerSlideEnabled) {
-        Remove-ItemProperty -LiteralPath $touchpad -Name FourFingerSlideEnabled
-    } else {
-        Set-ItemProperty -LiteralPath $touchpad -Name FourFingerSlideEnabled -Value $previous.FourFingerSlideEnabled
-    }
+$current = Get-PortableTouchpadSettings $applied.Keys
+$revert = [ordered]@{}
+foreach ($name in $applied.Keys) {
+    if ($null -ne $current[$name] -and $current[$name] -eq $applied[$name]) { $revert[$name] = $previous[$name] }
 }
+if ($revert.Count) { Set-PortableTouchpadSettings $revert }
 Write-Host "Disabled the portable desktop. Files remain at $rootPath."
