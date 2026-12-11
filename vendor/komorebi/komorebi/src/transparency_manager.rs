@@ -4,6 +4,7 @@ use crossbeam_channel::Receiver;
 use crossbeam_channel::Sender;
 use crossbeam_utils::atomic::AtomicConsume;
 use parking_lot::Mutex;
+use regex::Regex;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::LazyLock;
@@ -16,7 +17,9 @@ use crate::TRANSPARENCY_BLACKLIST;
 use crate::Window;
 use crate::WindowManager;
 use crate::WindowsApi;
+use crate::core::config_generation::MatchingRule;
 use crate::should_act;
+use crate::workspace::Workspace;
 
 pub static TRANSPARENCY_ENABLED: AtomicBool = AtomicBool::new(false);
 pub static TRANSPARENCY_ALPHA: AtomicU8 = AtomicU8::new(200);
@@ -89,6 +92,75 @@ pub fn release(hwnd: isize) {
     layers.remove(&hwnd);
 }
 
+fn is_blacklisted(
+    window: Window,
+    rules: &[MatchingRule],
+    identifiers: &HashMap<String, Regex>,
+) -> bool {
+    if rules.is_empty() {
+        return false;
+    }
+    let (Ok(title), Ok(exe), Ok(class), Ok(path)) =
+        (window.title(), window.exe(), window.class(), window.path())
+    else {
+        return false;
+    };
+    should_act(&title, &exe, &class, &path, rules, identifiers).is_some()
+}
+
+fn preview_targets(
+    workspace: &Workspace,
+    incoming: impl IntoIterator<Item = isize>,
+) -> Vec<Window> {
+    if !workspace.tile
+        || workspace.monocle_container.is_some()
+        || workspace.maximized_window.is_some()
+    {
+        return Vec::new();
+    }
+    let Some(focused) = workspace
+        .focused_container()
+        .and_then(|container| container.focused_window())
+    else {
+        return Vec::new();
+    };
+    incoming
+        .into_iter()
+        .filter(|&hwnd| hwnd != focused.hwnd)
+        .filter_map(|hwnd| {
+            let front = workspace.container_for_window(hwnd)?.focused_window()?;
+            (front.hwnd == hwnd).then_some(*front)
+        })
+        .collect()
+}
+
+pub(crate) fn prepare_workspace_preview(
+    workspace: &Workspace,
+    incoming: impl IntoIterator<Item = isize>,
+) -> Vec<isize> {
+    if !TRANSPARENCY_ENABLED.load_consume() {
+        return Vec::new();
+    }
+
+    let blacklist = TRANSPARENCY_BLACKLIST.lock();
+    let identifiers = REGEX_IDENTIFIERS.lock();
+    let mut prepared = Vec::new();
+    for window in preview_targets(workspace, incoming) {
+        if is_blacklisted(window, &blacklist, &identifiers) {
+            continue;
+        }
+        match window.transparent_for_workspace_preview() {
+            Ok(true) => prepared.push(window.hwnd),
+            Ok(false) => {}
+            Err(error) => tracing::debug!(
+                "could not prepare transparency for {}: {error}",
+                window.hwnd
+            ),
+        }
+    }
+    prepared
+}
+
 pub fn channel() -> &'static (Sender<Notification>, Receiver<Notification>) {
     CHANNEL.get_or_init(|| crossbeam_channel::bounded(1))
 }
@@ -149,6 +221,14 @@ pub fn handle_notifications(wm: Arc<Mutex<WindowManager>>) -> color_eyre::Result
                 // Workspaces with tiling disabled don't have transparent windows
                 if !ws.tile || workspace_idx != focused_workspace_idx {
                     for window in ws.visible_windows().iter().flatten() {
+                        // A vertical gesture owns the incoming preview until it settles.
+                        if state
+                            .workspace_pan
+                            .as_ref()
+                            .is_some_and(|pan| pan.preserves_preview_transparency(window.hwnd))
+                        {
+                            continue;
+                        }
                         if let Err(error) = window.opaque() {
                             let hwnd = window.hwnd;
                             tracing::error!("failed to make window {hwnd} opaque: {error}")
@@ -220,23 +300,7 @@ pub fn handle_notifications(wm: Arc<Mutex<WindowManager>>) -> color_eyre::Result
                             continue;
                         }
 
-                        let blacklisted = if !transparency_blacklist.is_empty()
-                            && let (Ok(title), Ok(exe), Ok(class), Ok(path)) =
-                                (window.title(), window.exe(), window.class(), window.path())
-                        {
-                            should_act(
-                                &title,
-                                &exe,
-                                &class,
-                                &path,
-                                &transparency_blacklist,
-                                &regex_identifiers,
-                            )
-                            .is_some()
-                        } else {
-                            false
-                        };
-                        if blacklisted {
+                        if is_blacklisted(*window, &transparency_blacklist, &regex_identifiers) {
                             release(hwnd);
                         } else if let Err(error) = window.transparent() {
                             tracing::error!(
@@ -316,11 +380,48 @@ mod tests {
                 panic!("a retired animation must not run")
             })?;
             release(window.hwnd);
+            // Repeated previews must reacquire the layer and cancel cleanly every time.
+            for _ in 0..8 {
+                assert!(window.transparent_for_workspace_preview()?);
+                assert_eq!(
+                    WindowsApi::get_transparent(window.hwnd)?,
+                    TRANSPARENCY_ALPHA.load_consume()
+                );
+                release(window.hwnd);
+                assert!(!window.ex_style()?.contains(ExtendedWindowStyle::LAYERED));
+                assert!(!owns_layer(window.hwnd));
+            }
             Ok(())
         })();
         // The test creates and destroys this HWND on the same thread.
         unsafe { DestroyWindow(hwnd)? };
         result
+    }
+
+    #[test]
+    fn workspace_preview_only_dims_incoming_unfocused_tiles() {
+        let mut workspace = Workspace::default();
+        let mut inactive = crate::container::Container::default();
+        // Build the stack without producing HWND operations for synthetic handles.
+        inactive
+            .windows_mut()
+            .extend([Window::from(-11), Window::from(-12)]);
+        inactive.focus_window(1);
+        workspace.insert_container_at_idx(0, inactive);
+        workspace.new_container_for_window(Window::from(-13));
+        workspace.new_container_for_window(Window::from(-14));
+        workspace
+            .floating_windows_mut()
+            .push_back(Window::from(-15));
+        workspace.focus_container_by_window(-13).unwrap();
+
+        let incoming = [-11, -12, -13, -15];
+        assert_eq!(
+            preview_targets(&workspace, incoming),
+            vec![Window::from(-12)]
+        );
+        workspace.tile = false;
+        assert!(preview_targets(&workspace, incoming).is_empty());
     }
 
     #[test]

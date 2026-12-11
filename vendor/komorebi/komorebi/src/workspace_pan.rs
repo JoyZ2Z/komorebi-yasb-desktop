@@ -12,6 +12,7 @@ use crate::animation::transition::{self, shifted};
 use crate::core::{CycleDirection, HidingBehaviour, Rect, SocketMessage};
 use crate::pan::ReleaseMotion;
 use crate::state::State;
+use crate::transparency_manager;
 use crate::window_manager::WindowManager;
 use crate::workspace::Workspace;
 use crate::{HIDDEN_HWNDS, HIDING_BEHAVIOUR, Notification, NotificationEvent, Window, WindowsApi};
@@ -79,11 +80,17 @@ pub(crate) struct WorkspacePan {
     motion: Motion,
     release: ReleaseMotion,
     outgoing: Windows,
+    parked_outgoing: Windows,
     incoming: Windows,
+    preview_transparency: Vec<isize>,
     settling: Option<bool>,
 }
 
 impl WorkspacePan {
+    pub(crate) fn preserves_preview_transparency(&self, hwnd: isize) -> bool {
+        self.preview_transparency.contains(&hwnd)
+    }
+
     fn keep_bar_in_front(&self) {
         let Some(bar) = self.top_bar else { return };
         let window = Window::from(bar);
@@ -221,6 +228,27 @@ fn preview_windows(workspace: &Workspace, clip: Rect, incoming: bool) -> Windows
         .collect()
 }
 
+fn parked_preview_columns(workspace: &Workspace) -> impl Iterator<Item = (isize, bool)> {
+    let previewing_tiles =
+        workspace.tile && workspace.is_scrolling() && workspace.monocle_container.is_none();
+    workspace
+        .scrolling_lefts()
+        .into_iter()
+        .filter_map(move |(hwnd, left, visible)| {
+            (previewing_tiles && !visible).then_some((hwnd, left < 0))
+        })
+}
+
+fn outside_preview_edge(rect: Rect, clip: Rect, on_left: bool) -> Rect {
+    // Leave enough room for the native DWM shadow as well as the window frame.
+    let left = if on_left {
+        clip.left - clip.right - rect.right
+    } else {
+        clip.left + 2 * clip.right
+    };
+    Rect { left, ..rect }
+}
+
 impl WindowManager {
     pub(crate) fn workspace_pan_begin(
         &mut self,
@@ -282,6 +310,38 @@ impl WindowManager {
             }
         }
 
+        // Set the preview alpha while the destination surfaces are still cloaked.
+        let preview_transparency = transparency_manager::prepare_workspace_preview(
+            entering,
+            prepared.iter().map(|&(hwnd, _)| hwnd),
+        );
+        // Parked columns have a thin visible edge for horizontal Pan. Suppress
+        // that edge for the vertical gesture without changing Scrolling's viewport.
+        let mut parked_outgoing = Vec::new();
+        for (hwnd, on_left) in parked_preview_columns(leaving) {
+            let window = Window::from(hwnd);
+            if window.is_miminized()
+                || !window.is_visible()
+                || !window.is_cloaked().is_ok_and(|cloaked| !cloaked)
+            {
+                continue;
+            }
+            let Ok(rect) = WindowsApi::window_rect(hwnd) else {
+                continue;
+            };
+            crate::animation::native_dispatcher::NativeDispatcher::cancel_movement(hwnd);
+            crate::border_manager::set_held(hwnd, true);
+            if WindowsApi::complete_workspace_slide(
+                hwnd,
+                &outside_preview_edge(rect, clip, on_left),
+            )
+            .is_ok()
+            {
+                parked_outgoing.push((hwnd, rect));
+            } else {
+                crate::border_manager::set_held(hwnd, false);
+            }
+        }
         self.workspace_pan_token = self.workspace_pan_token.wrapping_add(1);
         self.workspace_pan = Some(WorkspacePan {
             monitor: self.focused_monitor_idx(),
@@ -298,7 +358,9 @@ impl WindowManager {
             },
             release: ReleaseMotion::new(first_t),
             outgoing,
+            parked_outgoing,
             incoming: prepared,
+            preview_transparency,
             settling: None,
         });
         let pan = self
@@ -428,7 +490,12 @@ impl WindowManager {
         // interruption can invalidate the release decision.
         let commit = commit && pan.matches(self);
         if commit {
-            transition::remember_departure(pan.outgoing.iter().map(|&(hwnd, _)| hwnd));
+            transition::remember_departure(
+                pan.outgoing
+                    .iter()
+                    .chain(&pan.parked_outgoing)
+                    .map(|&(hwnd, _)| hwnd),
+            );
             // Preserve the old hotkey behavior, but only once the change is committed.
             if let Err(error) = self.minimize_floats_before_switch(pan.target) {
                 tracing::warn!("could not minimize an outgoing floating window: {error}");
@@ -450,6 +517,22 @@ impl WindowManager {
             }
             crate::border_manager::set_held(hwnd, false);
         }
+        for &(hwnd, rect) in &pan.parked_outgoing {
+            if WindowsApi::is_window(hwnd) && !WindowsApi::is_iconic(hwnd) {
+                if commit {
+                    Window::from(hwnd).hide();
+                }
+                let _ = WindowsApi::complete_workspace_slide(hwnd, &rect);
+            }
+            crate::border_manager::set_held(hwnd, false);
+        }
+
+        if !commit {
+            for &hwnd in &pan.preview_transparency {
+                transparency_manager::release(hwnd);
+            }
+        }
+
         let handoff = if commit {
             let _in_place = crate::live_resize::InPlace::new();
             let focus = self.focus_workspace_towards(pan.target, None, |_| {});
@@ -499,7 +582,12 @@ impl WindowManager {
         };
         let hwnd = event.hwnd();
         let preview = pan.incoming.iter().any(|&(id, _)| id == hwnd);
-        let participating = preview || pan.outgoing.iter().any(|&(id, _)| id == hwnd);
+        let participating = preview
+            || pan
+                .outgoing
+                .iter()
+                .chain(&pan.parked_outgoing)
+                .any(|&(id, _)| id == hwnd);
         match event {
             Show(..) | Uncloak(..) if preview => return Ok(true),
             FocusChange(..) => {
@@ -670,7 +758,9 @@ mod tests {
             },
             release: ReleaseMotion::new(None),
             outgoing: vec![],
+            parked_outgoing: vec![],
             incoming: vec![],
+            preview_transparency: vec![],
             settling: None,
         });
 
@@ -689,6 +779,54 @@ mod tests {
         assert!(wm.workspace_pan.is_none());
         drop(wm);
         std::fs::remove_file(socket).unwrap();
+    }
+
+    #[test]
+    fn vertical_preview_suppresses_parked_columns_on_their_own_screen_edges() {
+        use crate::container::Container;
+        use crate::{DefaultLayout, Layout};
+
+        let clip = Rect {
+            left: 100,
+            top: 0,
+            right: 1200,
+            bottom: 800,
+        };
+        let mut workspace = Workspace::default();
+        workspace.layout = Layout::Default(DefaultLayout::Scrolling);
+        workspace.set_scrolling_columns(2);
+        for hwnd in -30..=-25 {
+            let mut container = Container::default();
+            container.add_window(Window::from(hwnd));
+            workspace.insert_container_at_idx(workspace.containers().len(), container);
+        }
+        for (index, expect_left, expect_right) in
+            [(0, false, true), (3, true, true), (5, true, false)]
+        {
+            workspace.focus_container(index);
+            workspace.layout_scrolling(&clip, 0);
+            let parked = parked_preview_columns(&workspace).collect::<Vec<_>>();
+            assert_eq!(parked.iter().any(|&(_, left)| left), expect_left);
+            assert_eq!(parked.iter().any(|&(_, left)| !left), expect_right);
+            for (_, on_left) in parked {
+                let rect = Rect {
+                    left: if on_left {
+                        clip.left - 595
+                    } else {
+                        clip.left + clip.right - 5
+                    },
+                    top: 42,
+                    right: 600,
+                    bottom: 740,
+                };
+                assert!(intersects(rect, clip));
+                let suppressed = outside_preview_edge(rect, clip, on_left);
+                assert!(!intersects(suppressed, clip));
+                assert_eq!(suppressed.top, rect.top);
+                assert_eq!(suppressed.right, rect.right);
+                assert_eq!(suppressed.bottom, rect.bottom);
+            }
+        }
     }
 
     #[test]
@@ -714,9 +852,13 @@ mod tests {
             },
             release: ReleaseMotion::new(None),
             outgoing: vec![(11, rect)],
+            parked_outgoing: vec![(33, rect)],
             incoming: vec![(22, rect)],
+            preview_transparency: vec![22],
             settling: None,
         };
+        assert!(pan.preserves_preview_transparency(22));
+        assert!(!pan.preserves_preview_transparency(11));
         pan.motion.push(2.0);
         let positions = pan.positions(pan.motion.offset());
         assert_eq!(

@@ -741,13 +741,30 @@ impl Window {
             AnimationEngine::animate(render_dispatcher, duration)
         } else {
             transparency_manager::apply(self.hwnd, &revision, false, || {
-                self.set_layered_style()?;
-                WindowsApi::set_transparent(
-                    self.hwnd,
-                    transparency_manager::TRANSPARENCY_ALPHA.load_consume(),
-                )
+                self.apply_configured_alpha()
             })
         }
+    }
+
+    pub(crate) fn transparent_for_workspace_preview(self) -> eyre::Result<bool> {
+        let Some(revision) = transparency_manager::begin(self, false)? else {
+            return Ok(false);
+        };
+        let applied = transparency_manager::apply(self.hwnd, &revision, false, || {
+            self.apply_configured_alpha()
+        });
+        if applied.is_err() {
+            transparency_manager::release(self.hwnd);
+        }
+        applied.map(|()| true)
+    }
+
+    fn apply_configured_alpha(self) -> eyre::Result<()> {
+        self.set_layered_style()?;
+        WindowsApi::set_transparent(
+            self.hwnd,
+            transparency_manager::TRANSPARENCY_ALPHA.load_consume(),
+        )
     }
 
     pub fn opaque(self) -> eyre::Result<()> {
