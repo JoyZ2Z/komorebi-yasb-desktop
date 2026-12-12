@@ -99,24 +99,60 @@ Item {
     readonly property int stride: dotSize + 2 * inset + settings.spacing
     readonly property int slideTarget: workspaceModel.connected && !vertical && !settings.hideEmptyWorkspaces
         ? activeIndex : -1
-    property real pillIndex: -1
+    readonly property int slotCount: workspaceModel.workspaces.length
+    property int previousTarget: -1
+    property real travel: 0
+    // The interval after the last dot joins the right and left ends.
+    readonly property real pillIndex: slotCount > 0 ? (travel % slotCount + slotCount) % slotCount : 0
+    readonly property real wrap: Math.max(0, pillIndex - (slotCount - 1))
 
-    // A preconnected model may start at index zero without a change signal.
-    Component.onCompleted: pillIndex = slideTarget
-    onSlideTargetChanged: {
-        slide.stop()
-        if (slideTarget < 0 || pillIndex < 0 || pillIndex >= workspaceModel.workspaces.length)
-            pillIndex = slideTarget
-        else {
-            slide.to = slideTarget
-            slide.start()
+    function dotShift(index: int): real {
+        if (wrap > 0) {
+            if (index === 0) return Math.min(0.5, wrap)
+            if (index === slotCount - 1) return Math.max(0.5, wrap)
+            return wrap
         }
+        return Math.max(0, Math.min(1, index - pillIndex + 0.5))
+    }
+
+    function resetSlide() {
+        slide.stop()
+        previousTarget = slideTarget
+        travel = Math.max(0, slideTarget)
+    }
+    Component.onCompleted: resetSlide()
+    onSlotCountChanged: resetSlide()
+    onSlideTargetChanged: {
+        if (slideTarget < 0 || previousTarget < 0 || previousTarget >= slotCount) {
+            resetSlide()
+            return
+        }
+        slide.stop()
+        const last = slotCount - 1
+        const from = pillIndex
+        let destination = slideTarget
+        if (from === slideTarget) {
+            resetSlide()
+            return
+        }
+        if (from > last) {
+            // A reversal or another step arrived while the pill straddles the seam.
+            if (slideTarget < last / 2) destination += slotCount
+        } else if (slotCount > 2 && previousTarget === 0 && slideTarget === last) {
+            destination = -1
+        } else if (slotCount > 2 && previousTarget === last && slideTarget === 0) {
+            destination = slotCount
+        }
+        previousTarget = slideTarget
+        travel = from
+        slide.to = destination
+        slide.start()
     }
 
     NumberAnimation {
         id: slide
         target: komorebiWorkspaces
-        property: "pillIndex"
+        property: "travel"
         duration: 155
         easing.type: Easing.OutCubic
     }
@@ -231,7 +267,7 @@ Item {
                         anchors.verticalCenter: parent.verticalCenter
                         x: !sliding ? (button.width - width) / 2
                             : button.modelData.index * komorebiWorkspaces.stride - button.x + komorebiWorkspaces.inset
-                            + komorebiWorkspaces.extra * Math.max(0, Math.min(1, button.modelData.index - komorebiWorkspaces.pillIndex + 0.5))
+                            + komorebiWorkspaces.extra * komorebiWorkspaces.dotShift(button.modelData.index)
                         width: height + (!sliding && button.active ? komorebiWorkspaces.extra : 0)
                         height: komorebiWorkspaces.dotSize
                         radius: height / 2
@@ -305,15 +341,35 @@ Item {
         }
     }
 
-    Rectangle {
-        objectName: "active-pill"
+    // Only clip the highlight, leaving the original buttons and hit targets intact.
+    Item {
+        id: track
         visible: komorebiWorkspaces.slideTarget >= 0
-        x: buttons.x + komorebiWorkspaces.inset + komorebiWorkspaces.pillIndex * komorebiWorkspaces.stride
-        anchors.verticalCenter: buttons.verticalCenter
-        width: height + komorebiWorkspaces.extra
+        x: buttons.x
+        width: komorebiWorkspaces.slotCount * komorebiWorkspaces.stride + komorebiWorkspaces.extra
+            - komorebiWorkspaces.settings.spacing
         height: komorebiWorkspaces.dotSize
-        radius: height / 2
-        color: komorebiWorkspaces.settings.activeColor
+        anchors.verticalCenter: buttons.verticalCenter
+        clip: true
+
+        Rectangle {
+            id: pill
+            objectName: "active-pill"
+            x: komorebiWorkspaces.inset + komorebiWorkspaces.pillIndex * komorebiWorkspaces.stride
+                + komorebiWorkspaces.wrap * komorebiWorkspaces.extra
+            width: height + komorebiWorkspaces.extra
+            height: track.height
+            radius: height / 2
+            color: komorebiWorkspaces.settings.activeColor
+        }
+        Rectangle {
+            visible: komorebiWorkspaces.wrap > 0
+            x: pill.x - track.width - komorebiWorkspaces.settings.spacing
+            width: pill.width
+            height: pill.height
+            radius: pill.radius
+            color: pill.color
+        }
     }
 
     WheelHandler {
