@@ -41,3 +41,13 @@ assert run([None,'Begin',None,'Begin','End'])==[0,0,0,0,4,None]
 # A new snapshot repairs a lost terminal event without unfreezing mid-gesture.
 assert run([None,'Begin',None,None],[False,True,True,False])==[0,0,0,3,None]
 assert run([None,None,None],[False,True,False])==[0,0,2,None]
+
+project = method("workspaces", "_stack_snapshot")
+ring = lambda *a: {"elements": list(a), "focused": len(a) - 1}
+desk = {"containers": ring({"windows":ring({"hwnd":1},{"hwnd":2})}), "floating_windows":ring({"hwnd":5})}
+assert project(desk)==dict(stackSize=2,stackIndex=1,tiledHwnd=2,floatCount=1)
+desk["monocle_container"]={"windows":ring({"hwnd":3})}
+assert project(desk)["tiledHwnd"]==3
+assert project({})==dict(stackSize=0,stackIndex=-1,tiledHwnd=0,floatCount=-1)
+assert project({"floating_windows":ring()})["floatCount"]==0
+print("Stack snapshots: regular, monocle, missing and empty passed")

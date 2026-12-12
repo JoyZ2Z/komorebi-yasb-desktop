@@ -64,10 +64,17 @@ internal static class TouchpadPan
             }
             catch (Exception ex)
             {
-                File.WriteAllText(statusPath, "error: " + ex.Message);
+                TouchpadPan.WriteDiagnostic(statusPath, "error: " + ex.Message);
                 return 1;
             }
         }
+    }
+
+    internal static void WriteDiagnostic(string path, string content)
+    {
+        try { File.WriteAllText(path, content); }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -187,7 +194,7 @@ internal sealed class InputWindow : NativeWindow, IDisposable
             if (!TouchpadPan.RegisterRawInputDevices(registration, 1, (uint)Marshal.SizeOf(registration[0])))
                 throw new Win32Exception(Marshal.GetLastWin32Error());
             EnumeratePads();
-            SaveStatus();
+            if (probe) SaveStatus();
             if (probe)
             {
                 var finish = new System.Windows.Forms.Timer { Interval = 45000 };
@@ -248,7 +255,7 @@ internal sealed class InputWindow : NativeWindow, IDisposable
         catch (Exception ex)
         {
             gesture.Reset();
-            File.WriteAllText(statusPath, "error: " + ex.Message);
+            TouchpadPan.WriteDiagnostic(statusPath, "error: " + ex.Message);
             Application.ExitThread();
         }
         base.WndProc(ref message);
@@ -300,7 +307,7 @@ internal sealed class InputWindow : NativeWindow, IDisposable
         else updates++;
         if (!probe)
             stream.Write(message);
-        if (message == PanStream.End || message == PanStream.Cancel || probe && message == PanStream.Begin)
+        if (probe && (message == PanStream.End || message == PanStream.Cancel || message == PanStream.Begin))
             SaveStatus();
     }
 
@@ -310,7 +317,7 @@ internal sealed class InputWindow : NativeWindow, IDisposable
         foreach (var pad in devices.Values)
             if (pad != null)
                 compatible++;
-        File.WriteAllText(statusPath, string.Format(CultureInfo.InvariantCulture,
+        TouchpadPan.WriteDiagnostic(statusPath, string.Format(CultureInfo.InvariantCulture,
             "mode={0}\ncompatible_devices={1}\nframes={2}\ngesture_frames={3}\nhorizontal={4}\nmoves={5}\nended={6}\ncancelled={7}\nstream_error={8}\ngesture_contacts={9}\n",
             probe ? "probe" : "live", compatible, frames, gestureFrames, horizontal,
             updates, ended, cancelled, stream.LastError ?? "", TouchpadPan.GestureContacts));

@@ -8,12 +8,12 @@ import "../../shared"
 Item {
     id: stack
     required property BarBase bar
-    property int count: 0
-    property int selected: -1
-    property int foreground: focus.window.hwnd ?? 0
+    readonly property int count: workspace?.layer === "Floating" ? 0 : (workspace?.stackSize ?? 0)
+    readonly property int selected: workspace?.stackIndex ?? -1
+    property var foreground: focus.window.hwnd ?? 0
     property var workspace: workspaces.workspaces.find(item => item.active)
     property bool coverTracking: false
-    property int coverTarget: 0
+    property var coverTarget: 0
     readonly property string coverWorkspaceKey: workspaces.connected && !workspaces.paused
         && workspace?.tile === true && workspaces.monitorIndex >= 0
         ? workspaces.monitorIndex + ":" + workspace.index : ""
@@ -24,15 +24,19 @@ Item {
     visible: count > 1
 
     function refresh() {
-        if ((workspace?.windowCount > 1 || needsFocusCheck || coverTarget)
-            && workspaces.monitorIndex >= 0 && !query.running) {
-            query.monitorIndex = workspaces.monitorIndex
-            query.workspaceIndex = workspace.index
-            query.coverCandidate = coverTarget
-            query.run()
-        } else if (!(workspace?.windowCount > 1)) {
-            count = 0
-            selected = -1
+        const desk = stack.workspace
+        if (!desk || !desk.focused || !stack.coverWorkspaceKey)
+            return
+        const target = coverTarget
+        if (target && target === foreground && desk.floatCount > 0 && !minimizeCovered.running) {
+            coverTarget = 0
+            minimizeCovered.command = [desktopAction, "minimize-covered", String(target),
+                                       String(workspaces.monitorIndex), String(desk.index)]
+            minimizeCovered.run()
+        } else if (needsFocusCheck && desk.floatCount === 0 && !desk.maximized
+                   && desk.tiledHwnd && !recoverFocus.running) {
+            recoverFocus.command = [desktopAction, "recover-focus", String(desk.tiledHwnd)]
+            recoverFocus.run()
         }
     }
 
@@ -52,13 +56,14 @@ Item {
         cancelCoverCheck()
         if (coverTracking && coverWorkspaceKey !== "")
             coverTarget = foreground
-        settle.restart()
+        if ((coverTarget && workspace?.floatCount > 0) || needsFocusCheck)
+            settle.restart()
     }
-    onWorkspaceChanged: settle.restart()
+    onWorkspaceChanged: if ((coverTarget && workspace?.floatCount > 0) || needsFocusCheck) settle.restart()
     onNeedsFocusCheckChanged: if (needsFocusCheck) settle.restart()
     Component.onCompleted: {
         coverTracking = true
-        settle.start()
+        if (needsFocusCheck) settle.start()
     }
     readonly property string cli: "@@BIN@@/komorebic-no-console.exe"
     readonly property string desktopAction: "@@RUNTIME@@/bin/komorebi-window-action.exe"
@@ -71,53 +76,6 @@ Item {
     }
     KomorebiWorkspacesModel { id: workspaces; screenName: stack.bar.screenName }
 
-    Process {
-        id: query
-        property int monitorIndex: -1
-        property int workspaceIndex: -1
-        property int coverCandidate: 0
-        command: [stack.cli, "state"]
-        format: "json"
-        timeout: 1500
-        onFinished: code => {
-            if (code !== 0 || monitorIndex !== workspaces.monitorIndex
-                || workspaceIndex !== stack.workspace?.index)
-                return
-            const state = query.data
-            const mon = state?.monitors?.elements?.[monitorIndex]
-            if (mon?.workspaces?.focused !== workspaceIndex)
-                return
-            const desk = mon.workspaces.elements[workspaceIndex]
-            const target = coverCandidate
-            if (target && target === stack.coverTarget) {
-                stack.coverTarget = 0
-                if (target === stack.foreground && desk?.tile
-                    && desk.floating_windows?.elements?.length > 0 && !minimizeCovered.running) {
-                    minimizeCovered.command = [stack.desktopAction, "minimize-covered",
-                        String(target), String(monitorIndex), String(workspaceIndex)]
-                    minimizeCovered.run()
-                }
-            } else if (stack.coverTarget) {
-                settle.restart()
-            }
-            const container = desk?.monocle_container ?? desk?.containers?.elements?.[desk.containers.focused]
-            if (!desk || desk.layer === "Floating") {
-                stack.count = 0
-                stack.selected = -1
-                // Komorebi 0.1.41 can leave the floating layer selected after its last window is removed.
-                const hwnd = container?.windows?.elements?.[container.windows.focused]?.hwnd
-                if (desk?.tile && desk.floating_windows?.elements?.length === 0
-                    && !desk.maximized_window && !state.is_paused && state.monitors.focused === monitorIndex
-                    && stack.needsFocusCheck && hwnd && !recoverFocus.running) {
-                    recoverFocus.command = [stack.desktopAction, "recover-focus", String(hwnd)]
-                    recoverFocus.run()
-                }
-                return
-            }
-            stack.count = container?.windows?.elements?.length ?? 0
-            stack.selected = container?.windows?.focused ?? -1
-        }
-    }
     Process {
         id: minimizeCovered
         timeout: 1000

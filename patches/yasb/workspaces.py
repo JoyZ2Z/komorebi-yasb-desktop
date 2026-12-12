@@ -135,6 +135,31 @@ def workspace_feed() -> _WorkspaceFeed:
     return _feed
 
 
+def _stack_snapshot(workspace: KomorebiNode) -> dict[str, int]:
+    """Project only the data the stack buttons and guarded actions need."""
+    def focused(ring):
+        ring = as_node(ring) or {}
+        elements = as_list(ring.get("elements")) or []
+        idx = ring.get("focused")
+        if isinstance(idx, int) and 0 <= idx < len(elements):
+            return as_node(elements[idx]), idx, len(elements)
+        return None, -1, 0
+
+    container = as_node(workspace.get("monocle_container"))
+    if container is None:
+        container = focused(workspace.get("containers"))[0]
+    window, index, size = focused((container or {}).get("windows"))
+    floating = as_node(workspace.get("floating_windows"))
+    floats = as_list(floating.get("elements")) if floating is not None else None
+    hwnd = (window or {}).get("hwnd")
+    return {
+        "stackSize": size, "stackIndex": index,
+        "tiledHwnd": hwnd if isinstance(hwnd, int) else 0,
+        # Unknown must never be mistaken for empty when recovering focus.
+        "floatCount": len(floats) if floats is not None else -1,
+    }
+
+
 def _layout(workspace: KomorebiNode) -> str:
     layout = as_node(workspace.get("layout"))
     if layout is None:
@@ -329,6 +354,7 @@ class KomorebiWorkspacesModel(QObject):
                     "focused": is_active and focused_monitor == monitor["index"],
                     "populated": bool(windows),
                     "windowCount": len(windows),
+                    **(_stack_snapshot(workspace) if is_active else {}),
                     "layout": _layout(workspace),
                     "layer": workspace.get("layer") or "",
                     "tile": bool(workspace.get("tile", True)),
