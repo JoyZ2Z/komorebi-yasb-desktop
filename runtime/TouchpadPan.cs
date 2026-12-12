@@ -532,7 +532,7 @@ internal sealed class TouchpadGesture
     private Phase phase;
     private ContactFrame start, previous;
     private ushort lastScanTime;
-    private double lastWallTime, elapsed, motionStart;
+    private double lastWallTime, elapsed;
 
     public TouchpadGesture(Action<string> emit) { this.emit = emit; }
 
@@ -557,7 +557,6 @@ internal sealed class TouchpadGesture
             lastScanTime = sample.ScanTime;
             lastWallTime = milliseconds;
             elapsed = 0;
-            motionStart = 0;
             phase = Phase.Undecided;
             return;
         }
@@ -576,28 +575,21 @@ internal sealed class TouchpadGesture
         if (phase == Phase.Undecided)
         {
             double x = Math.Abs(sample.X - start.X), y = Math.Abs(sample.Y - start.Y);
-            if (x < 0.02 && y < 0.02)
-                motionStart = elapsed;
-            if (y >= 0.20 && y > x * 1.35 &&
-                (sample.Y - previous.Y) * (sample.Y - start.Y) > 0)
-            {
-                // Only the last sample interval drives the first vertical frame.
-                // Match its time base so a short flick keeps its release velocity.
+            if (y >= 0.20 && y > x * 1.35 && (sample.Y - previous.Y) * (sample.Y - start.Y) > 0)
                 phase = Phase.Vertical;
-                motionStart = previousTime;
-                if ((previous.Y - start.Y) * (sample.Y - start.Y) < 0)
-                    previous.Y = start.Y;
-            }
-            else if (x >= 0.20 && x > y * 1.35)
+            else if (x >= 0.20 && x > y * 1.35 && (sample.X - previous.X) * (sample.X - start.X) > 0)
                 phase = Phase.Horizontal;
             else
             {
-                // Horizontal Pan still uses the original touch-down position.
-                previous.Y = sample.Y;
+                previous = sample;
                 return;
             }
+            // Touch-down determines direction only. Match the first delta and its
+            // timestamp to the last sample interval, excluding pre-lock drift.
+            if ((previous.X - start.X) * (sample.X - start.X) < 0) previous.X = start.X;
+            if ((previous.Y - start.Y) * (sample.Y - start.Y) < 0) previous.Y = start.Y;
             emit(PanStream.Begin);
-            emit(PanStream.Move(0, 0, motionStart, null));
+            emit(PanStream.Move(0, 0, previousTime, null));
         }
         double dx = phase == Phase.Horizontal ? sample.X - previous.X : 0;
         double dy = phase == Phase.Vertical ? sample.Y - previous.Y : 0;
@@ -742,25 +734,24 @@ internal static class SystemTest
         return new ContactFrame { Count = count, X = x, Y = y, FingerIds = ids };
     }
 
-    private static bool VerticalStart(double sign)
+    private static bool GestureStart(double x, double y)
     {
         var output = new List<string>();
         var g = new TouchpadGesture(output.Add);
         g.Update(Frame(3, 0, 0, 7), 0);
-        g.Update(Frame(3, 0, sign * 0.10, 7), 20);
-        g.Update(Frame(3, 0, sign * 0.19, 7), 38);
+        g.Update(Frame(3, x * 0.10, y * 0.10, 7), 20);
+        g.Update(Frame(3, x * 0.19, y * 0.19, 7), 38);
         if (output.Count != 0) return false;
-        g.Update(Frame(3, 0, sign * 0.21, 7), 42);
-        g.Update(Frame(3, 0, sign * 0.23, 7), 46);
-        g.Update(Frame(3, 0, sign * 0.21, 7), 50);
+        g.Update(Frame(3, x * 0.21, y * 0.21, 7), 42);
+        g.Update(Frame(3, x * 0.23, y * 0.23, 7), 46);
+        g.Update(Frame(3, x * 0.21, y * 0.21, 7), 50);
         g.Update(Frame(0, 0, 0, 0), 55);
         return output.Count == 6 && output[0] == PanStream.Begin &&
             output[1] == PanStream.Move(0, 0, 38, null) &&
-            output[2] == PanStream.Move(0, sign * 0.02, 42, null) &&
-            output[3] == PanStream.Move(0, sign * 0.02, 46, null) &&
-            output[4] == PanStream.Move(0, -sign * 0.02, 50, null) && output[5] == PanStream.End;
+            output[2] == PanStream.Move(x * 0.02, y * 0.02, 42, null) &&
+            output[3] == PanStream.Move(x * 0.02, y * 0.02, 46, null) &&
+            output[4] == PanStream.Move(-x * 0.02, -y * 0.02, 50, null) && output[5] == PanStream.End;
     }
-
 
     public static int Run()
     {
@@ -808,6 +799,7 @@ internal static class SystemTest
         g.Update(Frame(3, 2, 1, 7), 210);
         g.Update(Frame(0, 0, 0, 0), 220);
         bool extraFingerCancels = output.Count == 4 && output[3] == PanStream.Cancel;
-        return VerticalStart(-1) && VerticalStart(1) && horizontal && vertical && cancelled && fourFingerIgnored && extraFingerCancels ? 0 : 1;
+        return GestureStart(-1, 0) && GestureStart(1, 0) && GestureStart(0, -1) && GestureStart(0, 1) &&
+            horizontal && vertical && cancelled && fourFingerIgnored && extraFingerCancels ? 0 : 1;
     }
 }
