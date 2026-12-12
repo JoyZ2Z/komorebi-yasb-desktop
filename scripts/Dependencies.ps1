@@ -102,6 +102,15 @@ function Install-YasbRuntime {
     param([string] $Cache, [string] $Destination, [string] $Msi, [string] $PythonExe)
     $patchDirectory = Join-Path $PSScriptRoot '../patches/yasb'
     $PythonExe = Get-YasbPython $Cache $PythonExe
+    $sourceArgs = @("$Cache/yasb-src.zip")
+    try {
+        $sha = '6c57d5f04035bdf2ca7da714ce5ff43fac276882'
+        Get-VerifiedDownload "https://codeload.github.com/amnweb/yasb/zip/$sha" "$Cache/yasb-src.zip" 'BC8CDAEBFE00C8C8D66593124BF3E3B61BB21B7C6A7D1B78B8E367CD9CA6B8DF'
+    } catch {
+        if (!$Msi) { throw }
+        Write-Warning 'Verified sources unavailable. Using the MSI without optional startup optimization.'
+        $sourceArgs = @()
+    }
     if ($Msi) {
         $msiPath = (Resolve-Path -LiteralPath $Msi).Path
         if ((Get-FileHash -LiteralPath $msiPath).Hash -ne 'A867DBEA66508974F16EDC10636FEA8C2F7E6DD96C54BD2A87AD6341896B1119') {
@@ -113,11 +122,7 @@ function Install-YasbRuntime {
         $yasb = Get-ChildItem -LiteralPath $adminTarget -Filter yasb.exe -Recurse -File | Select-Object -First 1
         if (!$yasb) { throw 'The MSI did not contain yasb.exe.' }
         Get-ChildItem -LiteralPath $yasb.DirectoryName -Force -Exclude '*.msi' | Copy-Item -Destination $Destination -Recurse
-        & $PythonExe "$PSScriptRoot/update-yasb-library.py" "$Destination/lib/library.zip" $patchDirectory
-        if ($LASTEXITCODE -ne 0) { throw 'Could not apply the desktop patches to the frozen YASB app.' }
     } else {
-        $sha = '6c57d5f04035bdf2ca7da714ce5ff43fac276882'
-        Get-VerifiedDownload "https://codeload.github.com/amnweb/yasb/zip/$sha" "$Cache/yasb-src.zip" 'BC8CDAEBFE00C8C8D66593124BF3E3B61BB21B7C6A7D1B78B8E367CD9CA6B8DF'
         Expand-Archive -LiteralPath "$Cache/yasb-src.zip" -DestinationPath "$Cache/yasb-src" -Force
         $source = Join-Path $Cache "yasb-src/yasb-$sha"
         $modules = @(
@@ -149,6 +154,8 @@ function Install-YasbRuntime {
         Get-ChildItem -LiteralPath $outputDir -Force | Copy-Item -Destination $Destination -Recurse
     }
     if (!(Test-Path -LiteralPath "$Destination/yasb.exe")) { throw 'No YASB executable was staged.' }
+    & $PythonExe "$PSScriptRoot/update-yasb-library.py" "$Destination/lib/library.zip" $patchDirectory @sourceArgs
+    if ($LASTEXITCODE -ne 0) { throw 'Could not apply the desktop patches to the frozen YASB app.' }
 }
 
 function Get-DesktopFonts {
