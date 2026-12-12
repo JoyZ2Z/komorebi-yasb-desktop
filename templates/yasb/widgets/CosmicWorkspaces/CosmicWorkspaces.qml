@@ -106,10 +106,46 @@ Item {
     readonly property real pillIndex: slotCount > 0 ? (travel % slotCount + slotCount) % slotCount : 0
     readonly property real wrap: Math.max(0, pillIndex - (slotCount - 1))
 
+    readonly property bool quiet: Qt.styleHints.accessibility.motionPreference === Qt.ReducedMotion
+    readonly property bool crossing: wrap > 0
+    readonly property real fraction: pillIndex - Math.floor(pillIndex)
+    // The leading cap advances first, the trailing cap catches up. At 4px
+    // extension both caps remain monotonic over one 16px step.
+    readonly property bool singleStep: !slide.running || Math.abs(slide.to - slide.from) <= 1.01
+    readonly property real tension: quiet || !singleStep ? 0 : 4 * fraction * (1 - fraction)
+    property real squash: 0
+    readonly property color ink: Qt.tint(settings.activeColor, Qt.rgba(1, 1, 1, 0.055 * tension + 0.035 * squash))
+
+    function stopImpact() {
+        if (impact.running) impact.stop()
+        squash = 0
+    }
+
+    function land() {
+        if (!quiet && slideTarget >= 0)
+            impact.restart()
+    }
+
+    SequentialAnimation {
+        id: impact
+        NumberAnimation {
+            target: komorebiWorkspaces
+            property: "squash"
+            from: 0; to: 1; duration: 36
+            easing.type: Easing.OutQuad
+        }
+        NumberAnimation {
+            target: komorebiWorkspaces
+            property: "squash"
+            to: 0; duration: 90
+            easing.type: Easing.OutCubic
+        }
+    }
+
     function dotShift(index: int): real {
-        if (wrap > 0) {
-            if (index === 0) return Math.min(0.5, wrap)
-            if (index === slotCount - 1) return Math.max(0.5, wrap)
+        if (crossing) {
+            if (index === 0) return wrap / 2
+            if (index === slotCount - 1) return (1 + wrap) / 2
             return wrap
         }
         return Math.max(0, Math.min(1, index - pillIndex + 0.5))
@@ -146,8 +182,12 @@ Item {
         previewSource = source
         previewTarget = target
         travel = source + step * Math.min(value, 10000) / 10000
-        if (value === 10001)
+        if (value === 10001) {
             handoff.start()
+            land()
+        } else if (impact.running) {
+            stopImpact()
+        }
     }
 
     // Only arm after commit, never while a stationary finger holds a preview.
@@ -189,8 +229,10 @@ Item {
         } else if (slotCount > 2 && previousTarget === last && slideTarget === 0) {
             destination = slotCount
         }
+        stopImpact()
         previousTarget = slideTarget
         travel = from
+        slide.from = from
         slide.to = destination
         slide.start()
     }
@@ -199,8 +241,9 @@ Item {
         id: slide
         target: komorebiWorkspaces
         property: "travel"
-        duration: 155
+        duration: komorebiWorkspaces.quiet ? 0 : 155
         easing.type: Easing.OutCubic
+        onFinished: komorebiWorkspaces.land()
     }
 
     implicitWidth: !shown ? 0 : workspaceModel.connected ? buttons.implicitWidth : offline.implicitWidth
@@ -307,20 +350,33 @@ Item {
 
                 background: Item {
                     Rectangle {
-                        // Keep hit targets in their final layout. Each dot passes
-                        // under the pill while it moves from one side to the other.
+                        readonly property int slot: button.modelData.index
                         readonly property bool sliding: komorebiWorkspaces.slideTarget >= 0
+                        readonly property real distance: Math.abs(slot - komorebiWorkspaces.pillIndex)
+                        readonly property real share: !komorebiWorkspaces.crossing ? 0
+                            : slot === 0 ? komorebiWorkspaces.wrap
+                            : slot === komorebiWorkspaces.slotCount - 1 ? 1 - komorebiWorkspaces.wrap : 0
+                        readonly property color resting: button.modelData.populated ? komorebiWorkspaces.theme.colors.textSecondary
+                            : komorebiWorkspaces.theme.colors.border
+                        readonly property color base: button.hovered || button.visualFocus
+                            ? Qt.tint(resting, Qt.alpha(komorebiWorkspaces.settings.textColor, button.down ? 0.55 : 0.3)) : resting
+
+                        // At the seam both end dots grow in place, so neither cap
+                        // ever touches a rectangular clip or an adjacent control.
                         anchors.verticalCenter: parent.verticalCenter
                         x: !sliding ? (button.width - width) / 2
-                            : button.modelData.index * komorebiWorkspaces.stride - button.x + komorebiWorkspaces.inset
-                            + komorebiWorkspaces.extra * komorebiWorkspaces.dotShift(button.modelData.index)
-                        width: height + (!sliding && button.active ? komorebiWorkspaces.extra : 0)
+                            : slot * komorebiWorkspaces.stride - button.x + komorebiWorkspaces.inset
+                            + komorebiWorkspaces.extra * (komorebiWorkspaces.dotShift(slot) - share / 2)
+                        width: komorebiWorkspaces.dotSize + komorebiWorkspaces.extra * (sliding ? share : Number(button.active))
                         height: komorebiWorkspaces.dotSize
                         radius: height / 2
+                        antialiasing: true
+                        readonly property real reveal: !sliding || komorebiWorkspaces.crossing ? 1
+                            : Math.max(0, Math.min(1, (distance - 0.6) / 0.4))
+                        scale: 0.58 + 0.42 * reveal
+                        opacity: reveal * reveal * (3 - 2 * reveal)
                         color: !sliding && button.active ? komorebiWorkspaces.settings.activeColor
-                            : button.hovered || button.visualFocus ? komorebiWorkspaces.settings.hoveredColor
-                            : button.modelData.populated ? komorebiWorkspaces.theme.colors.textSecondary
-                            : komorebiWorkspaces.theme.colors.border
+                            : share > 0 ? Qt.tint(base, Qt.alpha(komorebiWorkspaces.ink, share * (2 - share))) : base
                     }
                 }
 
@@ -387,35 +443,19 @@ Item {
         }
     }
 
-    // Only clip the highlight, leaving the original buttons and hit targets intact.
-    Item {
-        id: track
-        visible: komorebiWorkspaces.slideTarget >= 0
-        x: buttons.x
-        width: komorebiWorkspaces.slotCount * komorebiWorkspaces.stride + komorebiWorkspaces.extra
-            - komorebiWorkspaces.settings.spacing
-        height: komorebiWorkspaces.dotSize
+    Rectangle {
+        id: pill
+        objectName: "active-pill"
+        visible: komorebiWorkspaces.slideTarget >= 0 && !komorebiWorkspaces.crossing
+        readonly property real restingWidth: komorebiWorkspaces.dotSize + komorebiWorkspaces.extra
+        x: buttons.x + komorebiWorkspaces.inset + komorebiWorkspaces.pillIndex * komorebiWorkspaces.stride
+            + (restingWidth - width) / 2
         anchors.verticalCenter: buttons.verticalCenter
-        clip: true
-
-        Rectangle {
-            id: pill
-            objectName: "active-pill"
-            x: komorebiWorkspaces.inset + komorebiWorkspaces.pillIndex * komorebiWorkspaces.stride
-                + komorebiWorkspaces.wrap * komorebiWorkspaces.extra
-            width: height + komorebiWorkspaces.extra
-            height: track.height
-            radius: height / 2
-            color: komorebiWorkspaces.settings.activeColor
-        }
-        Rectangle {
-            visible: komorebiWorkspaces.wrap > 0
-            x: pill.x - track.width - komorebiWorkspaces.settings.spacing
-            width: pill.width
-            height: pill.height
-            radius: pill.radius
-            color: pill.color
-        }
+        width: restingWidth + 4 * komorebiWorkspaces.tension - 1.2 * komorebiWorkspaces.squash
+        height: komorebiWorkspaces.dotSize - 0.55 * komorebiWorkspaces.tension + 0.45 * komorebiWorkspaces.squash
+        radius: height / 2
+        antialiasing: true
+        color: komorebiWorkspaces.ink
     }
 
     WheelHandler {
