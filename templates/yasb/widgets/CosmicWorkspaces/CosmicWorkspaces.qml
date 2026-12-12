@@ -91,6 +91,36 @@ Item {
     readonly property int activeIndex: activeWorkspace?.index ?? -1
     property real scrolled: 0
 
+    // The model can replace all delegates on a workspace snapshot. Keep the
+    // animation here so a second switch continues from the visible position.
+    readonly property int dotSize: 10
+    readonly property int inset: 2
+    readonly property int extra: 20
+    readonly property int stride: dotSize + 2 * inset + settings.spacing
+    readonly property int slideTarget: workspaceModel.connected && !vertical && !settings.hideEmptyWorkspaces
+        ? activeIndex : -1
+    property real pillIndex: -1
+
+    // A preconnected model may start at index zero without a change signal.
+    Component.onCompleted: pillIndex = slideTarget
+    onSlideTargetChanged: {
+        slide.stop()
+        if (slideTarget < 0 || pillIndex < 0 || pillIndex >= workspaceModel.workspaces.length)
+            pillIndex = slideTarget
+        else {
+            slide.to = slideTarget
+            slide.start()
+        }
+    }
+
+    NumberAnimation {
+        id: slide
+        target: komorebiWorkspaces
+        property: "pillIndex"
+        duration: 155
+        easing.type: Easing.OutCubic
+    }
+
     implicitWidth: !shown ? 0 : workspaceModel.connected ? buttons.implicitWidth : offline.implicitWidth
     implicitHeight: !shown ? 0 : workspaceModel.connected ? buttons.implicitHeight : offline.implicitHeight
     visible: shown
@@ -182,7 +212,8 @@ Item {
 
                 objectName: "workspace-" + modelData.index
                 visible: !komorebiWorkspaces.settings.hideEmptyWorkspaces || active || modelData.populated
-                implicitWidth: active ? 34 : 14
+                implicitWidth: komorebiWorkspaces.dotSize + 2 * komorebiWorkspaces.inset
+                    + (active ? komorebiWorkspaces.extra : 0)
                 implicitHeight: 28
                 hoverEnabled: true
                 Accessible.name: komorebiWorkspaces.label(modelData)
@@ -194,11 +225,17 @@ Item {
 
                 background: Item {
                     Rectangle {
-                        anchors.centerIn: parent
-                        width: button.active ? 30 : 10
-                        height: 10
-                        radius: Math.min(width, height) / 2
-                        color: button.active ? komorebiWorkspaces.settings.activeColor
+                        // Keep hit targets in their final layout. Each dot passes
+                        // under the pill while it moves from one side to the other.
+                        readonly property bool sliding: komorebiWorkspaces.slideTarget >= 0
+                        anchors.verticalCenter: parent.verticalCenter
+                        x: !sliding ? (button.width - width) / 2
+                            : button.modelData.index * komorebiWorkspaces.stride - button.x + komorebiWorkspaces.inset
+                            + komorebiWorkspaces.extra * Math.max(0, Math.min(1, button.modelData.index - komorebiWorkspaces.pillIndex + 0.5))
+                        width: height + (!sliding && button.active ? komorebiWorkspaces.extra : 0)
+                        height: komorebiWorkspaces.dotSize
+                        radius: height / 2
+                        color: !sliding && button.active ? komorebiWorkspaces.settings.activeColor
                             : button.hovered || button.visualFocus ? komorebiWorkspaces.settings.hoveredColor
                             : button.modelData.populated ? komorebiWorkspaces.theme.colors.textSecondary
                             : komorebiWorkspaces.theme.colors.border
@@ -266,6 +303,17 @@ Item {
             color: komorebiWorkspaces.settings.textColor
             font: komorebiWorkspaces.settings.font
         }
+    }
+
+    Rectangle {
+        objectName: "active-pill"
+        visible: komorebiWorkspaces.slideTarget >= 0
+        x: buttons.x + komorebiWorkspaces.inset + komorebiWorkspaces.pillIndex * komorebiWorkspaces.stride
+        anchors.verticalCenter: buttons.verticalCenter
+        width: height + komorebiWorkspaces.extra
+        height: komorebiWorkspaces.dotSize
+        radius: height / 2
+        color: komorebiWorkspaces.settings.activeColor
     }
 
     WheelHandler {
