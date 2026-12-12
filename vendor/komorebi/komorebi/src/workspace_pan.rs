@@ -102,7 +102,64 @@ pub(crate) struct WorkspacePan {
     settling: Option<bool>,
 }
 
+/// One scalar for the same frame that moves the windows. Never wait for a bar,
+/// open a new connection or serialize the window tree on the compositor thread.
+#[derive(Clone, Copy)]
+pub(crate) struct BarProgress {
+    hwnd: isize,
+    route: usize,
+    height: i32,
+    from: i32,
+    to: i32,
+}
+
+impl BarProgress {
+    fn value(self, time: f64) -> i32 {
+        use crate::animation::lerp::Lerp;
+        let pixels = self
+            .from
+            .lerp(self.to, time, crate::core::AnimationStyle::EaseOutCubic);
+        ((i64::from(pixels).abs() * 10000) / i64::from(self.height)).min(10000) as i32
+    }
+
+    pub(crate) fn publish(self, time: f64) {
+        self.post(self.value(time));
+    }
+
+    fn post(self, value: i32) {
+        use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, RegisterWindowMessageW};
+        static MESSAGE: OnceLock<u32> = OnceLock::new();
+        // SAFETY: The message name is a static, nul-terminated UTF-16 string.
+        let message = *MESSAGE.get_or_init(|| unsafe {
+            RegisterWindowMessageW(windows::core::w!("CosmicBar.WorkspacePan.v1"))
+        });
+        if message != 0 {
+            // SAFETY: Both fields are integers, never addresses. If YASB has
+            // closed or Windows rejects this optional notification, just skip it.
+            let _ = unsafe {
+                PostMessageW(
+                    Some(HWND(self.hwnd as *mut _)),
+                    message,
+                    WPARAM(self.route),
+                    LPARAM(value as isize),
+                )
+            };
+        }
+    }
+}
+
 impl WorkspacePan {
+    fn bar_progress(&self, to: i32) -> Option<BarProgress> {
+        Some(BarProgress {
+            hwnd: self.top_bar?,
+            route: self.source * 2 + usize::from(self.motion.sign < 0),
+            height: self.motion.height,
+            from: self.motion.offset(),
+            to,
+        })
+    }
+
     pub(crate) fn preserves_preview_transparency(&self, hwnd: isize) -> bool {
         self.preview_transparency.contains(&hwnd)
     }
@@ -440,7 +497,8 @@ impl WindowManager {
         let delta = pan.motion.push(dy);
         pan.release.record(t, delta, pressure);
         pan.keep_bar_in_front();
-        native_frame::follow_pan(pan.positions(pan.motion.offset()));
+        let offset = pan.motion.offset();
+        native_frame::follow_pan(pan.positions(offset), pan.bar_progress(offset));
         Ok(())
     }
 
@@ -488,7 +546,7 @@ impl WindowManager {
             })
             .collect();
         let token = pan.token;
-        native_frame::settle_workspace_pan(positions, duration, move || {
+        native_frame::settle_workspace_pan(positions, duration, pan.bar_progress(to), move || {
             if let Some(wm) = MANAGER.get().and_then(Weak::upgrade)
                 && let Err(error) = wm.lock().finish_workspace_pan(token)
             {
@@ -528,6 +586,11 @@ impl WindowManager {
         // notification. Only the originating workspace and an explicit
         // interruption can invalidate the release decision.
         let commit = commit && pan.matches(self);
+        // After cancel_pan the worker cannot post an older frame. Let the pill
+        // hold the endpoint until the authoritative workspace snapshot arrives.
+        if let Some(bar) = pan.bar_progress(0) {
+            bar.post(if commit { 10001 } else { 10002 });
+        }
         if commit {
             transition::remember_departure(
                 pan.outgoing
@@ -698,6 +761,25 @@ mod tests {
             area
         ));
         assert!(!matches_top_appbar(Rect { top: 70, ..bar }, monitor, area));
+    }
+
+    #[test]
+    fn bar_motion_tracks_window_pixels_in_both_directions_and_during_settle() {
+        for sign in [-1, 1] {
+            let frame = BarProgress {
+                hwnd: 0,
+                route: 0,
+                height: 2000,
+                from: 500 * sign,
+                to: 2000 * sign,
+            };
+            assert_eq!(frame.value(0.0), 2500);
+            assert_eq!(frame.value(0.5), 9065);
+            assert_eq!(frame.value(1.0), 10000);
+            let back = BarProgress { to: 0, ..frame };
+            assert_eq!(back.value(1.0), 0);
+            assert!(back.value(0.5) < back.value(0.0));
+        }
     }
 
     #[test]

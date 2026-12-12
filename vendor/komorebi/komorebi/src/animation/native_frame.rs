@@ -59,16 +59,22 @@ pub(crate) fn translate(hwnd: isize, rect: Rect) {
     }
 }
 
+#[derive(Clone, Copy)]
+enum PanView {
+    Scrolling(Rect),
+    Workspace(Option<crate::workspace_pan::BarProgress>),
+}
+
 enum PanFrame {
     Follow {
         positions: Positions,
-        scrolling_view: Option<Rect>,
+        view: PanView,
     },
     Settle {
         positions: Vec<PanLanding>,
         started: Instant,
         duration: Duration,
-        scrolling_view: Option<Rect>,
+        view: PanView,
     },
 }
 
@@ -80,9 +86,9 @@ pub(crate) struct PanLanding {
 }
 
 impl PanFrame {
-    fn positions(&self) -> (Positions, bool) {
+    fn positions(&self) -> (Positions, bool, f64) {
         match self {
-            Self::Follow { positions, .. } => (positions.clone(), true),
+            Self::Follow { positions, .. } => (positions.clone(), true, 1.0),
             Self::Settle {
                 positions,
                 started,
@@ -107,16 +113,14 @@ impl PanFrame {
                         (landing.hwnd, rect)
                     })
                     .collect();
-                (positions, progress >= 1.0)
+                (positions, progress >= 1.0, progress)
             }
         }
     }
 
-    fn scrolling_view(&self) -> Option<Rect> {
+    fn view(&self) -> PanView {
         match self {
-            Self::Follow { scrolling_view, .. } | Self::Settle { scrolling_view, .. } => {
-                *scrolling_view
-            }
+            Self::Follow { view, .. } | Self::Settle { view, .. } => *view,
         }
     }
 }
@@ -143,16 +147,16 @@ fn pan_worker() -> &'static PanWorker {
             .spawn(|| {
                 let worker = PAN_WORKER.get_or_init(PanWorker::default);
                 loop {
-                    let (revision, placements, completed) = {
+                    let (revision, placements, completed, progress) = {
                         let mut state = worker.state.lock();
                         while state.pending.is_none() {
                             worker.ready.wait(&mut state);
                         }
-                        let (positions, completed) = state
+                        let (positions, completed, progress) = state
                             .pending
                             .as_ref()
-                            .map_or_else(|| (Vec::new(), true), PanFrame::positions);
-                        (state.revision, positions, completed)
+                            .map_or_else(|| (Vec::new(), true, 1.0), PanFrame::positions);
+                        (state.revision, positions, completed, progress)
                     };
                     let placements: Positions = placements
                         .into_iter()
@@ -170,9 +174,8 @@ fn pan_worker() -> &'static PanWorker {
                         // The compositor wait must never run with either lock held.
                         let settled =
                             completed && matches!(state.pending, Some(PanFrame::Settle { .. }));
-                        let scrolling_view =
-                            state.pending.as_ref().and_then(PanFrame::scrolling_view);
-                        let submitted = if let Some(view) = scrolling_view {
+                        let view = state.pending.as_ref().map(PanFrame::view);
+                        let submitted = if let Some(PanView::Scrolling(view)) = view {
                             WindowsApi::position_scrolling_pan_frame(&placements, &view, settled)
                         } else if settled {
                             WindowsApi::position_animation_endpoint(&placements);
@@ -180,6 +183,9 @@ fn pan_worker() -> &'static PanWorker {
                         } else {
                             WindowsApi::position_pan_frame(&placements)
                         };
+                        if submitted && let Some(PanView::Workspace(Some(bar))) = view {
+                            bar.publish(progress);
+                        }
                         if completed && submitted {
                             state.pending = None;
                         }
@@ -223,40 +229,40 @@ fn submit_pan(frame: PanFrame, completion: Option<Box<dyn FnOnce() + Send>>) {
     worker.ready.notify_one();
 }
 
-pub(crate) fn follow_pan(positions: Positions) {
-    submit_follow(positions, None);
+pub(crate) fn follow_pan(positions: Positions, bar: Option<crate::workspace_pan::BarProgress>) {
+    submit_follow(positions, PanView::Workspace(bar));
 }
 
 pub(crate) fn follow_scrolling_pan(positions: Positions, view: Rect) {
-    submit_follow(positions, Some(view));
+    submit_follow(positions, PanView::Scrolling(view));
 }
 
-fn submit_follow(positions: Positions, scrolling_view: Option<Rect>) {
-    submit_pan(
-        PanFrame::Follow {
-            positions,
-            scrolling_view,
-        },
-        None,
-    );
+fn submit_follow(positions: Positions, view: PanView) {
+    submit_pan(PanFrame::Follow { positions, view }, None);
 }
 
 pub(crate) fn settle_scrolling_pan(positions: Vec<PanLanding>, duration: Duration, view: Rect) {
-    submit_settle(positions, duration, Some(view), None);
+    submit_settle(positions, duration, PanView::Scrolling(view), None);
 }
 
 pub(crate) fn settle_workspace_pan(
     positions: Vec<PanLanding>,
     duration: Duration,
+    bar: Option<crate::workspace_pan::BarProgress>,
     completion: impl FnOnce() + Send + 'static,
 ) {
-    submit_settle(positions, duration, None, Some(Box::new(completion)));
+    submit_settle(
+        positions,
+        duration,
+        PanView::Workspace(bar),
+        Some(Box::new(completion)),
+    );
 }
 
 fn submit_settle(
     positions: Vec<PanLanding>,
     duration: Duration,
-    scrolling_view: Option<Rect>,
+    view: PanView,
     completion: Option<Box<dyn FnOnce() + Send>>,
 ) {
     submit_pan(
@@ -264,7 +270,7 @@ fn submit_settle(
             positions,
             started: Instant::now(),
             duration,
-            scrolling_view,
+            view,
         },
         completion,
     );
@@ -299,7 +305,7 @@ mod tests {
     #[test]
     fn workspace_settle_callback_is_delivered_once_and_cancel_drops_old_callback() {
         let (old_tx, old_rx) = std::sync::mpsc::channel();
-        settle_workspace_pan(Vec::new(), Duration::from_secs(10), move || {
+        settle_workspace_pan(Vec::new(), Duration::from_secs(10), None, move || {
             let _ = old_tx.send(());
         });
         assert!(cancel_pan());
@@ -309,7 +315,7 @@ mod tests {
         ));
 
         let (new_tx, new_rx) = std::sync::mpsc::channel();
-        settle_workspace_pan(Vec::new(), Duration::ZERO, move || {
+        settle_workspace_pan(Vec::new(), Duration::ZERO, None, move || {
             let _ = new_tx.send(());
         });
         assert_eq!(new_rx.recv_timeout(Duration::from_secs(3)), Ok(()));
@@ -347,9 +353,9 @@ mod tests {
             }],
             started: Instant::now() - Duration::from_secs(5),
             duration,
-            scrolling_view: None,
+            view: PanView::Workspace(None),
         };
-        let (interim, completed) = frame.positions();
+        let (interim, completed, _) = frame.positions();
         assert!(!completed);
         assert!(interim[0].1.left < from.left);
         assert_eq!(interim[0].1.right, from.right);
@@ -367,8 +373,8 @@ mod tests {
             }],
             started: Instant::now(),
             duration: Duration::ZERO,
-            scrolling_view: None,
+            view: PanView::Workspace(None),
         };
-        assert_eq!(final_frame.positions(), (vec![(42, to)], true));
+        assert_eq!(final_frame.positions(), (vec![(42, to)], true, 1.0));
     }
 }

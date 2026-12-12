@@ -115,15 +115,61 @@ Item {
         return Math.max(0, Math.min(1, index - pillIndex + 0.5))
     }
 
+    // Only the visual position follows the preview. Actual activation, mouse
+    // targets and the wheel still follow Komorebi's committed workspace.
+    property int previewSource: -1
+    property int previewTarget: -1
+
+    Connections {
+        target: komorebiWorkspaces.Window.window
+        ignoreUnknownSignals: true
+        function onWorkspacePan(route: int, value: int) {
+            komorebiWorkspaces.followPreview(route, value)
+        }
+    }
+
+    function followPreview(route: int, value: int) {
+        if (slideTarget < 0 || slotCount < 2 || switchingTo >= 0)
+            return
+        const source = route >> 1
+        const step = (route & 1) ? 1 : -1
+        const target = (source + step + slotCount) % slotCount
+        if (source >= slotCount || (source !== slideTarget && source !== previewSource
+                && !(handoff.running && source === previewTarget)))
+            return
+        if (value === 10002) {
+            resetSlide()
+            return
+        }
+        slide.stop()
+        handoff.stop()
+        previewSource = source
+        previewTarget = target
+        travel = source + step * Math.min(value, 10000) / 10000
+        if (value === 10001)
+            handoff.start()
+    }
+
+    // Only arm after commit, never while a stationary finger holds a preview.
+    Timer {
+        id: handoff
+        interval: 650
+        onTriggered: komorebiWorkspaces.resetSlide()
+    }
+
     function resetSlide() {
         slide.stop()
+        handoff.stop()
+        previewSource = previewTarget = -1
         previousTarget = slideTarget
         travel = Math.max(0, slideTarget)
     }
     Component.onCompleted: resetSlide()
     onSlotCountChanged: resetSlide()
     onSlideTargetChanged: {
-        if (slideTarget < 0 || previousTarget < 0 || previousTarget >= slotCount) {
+        if (previewSource >= 0 && slideTarget === previewSource && switchingTo < 0)
+            return
+        if (previewSource >= 0 || slideTarget < 0 || previousTarget < 0 || previousTarget >= slotCount) {
             resetSlide()
             return
         }

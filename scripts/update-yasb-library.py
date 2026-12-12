@@ -45,7 +45,26 @@ def deferred_sources(source_zip: Path):
                 if text.count(line) != 1:
                     raise ValueError(f"Import changed in {target}: {module}")
                 text = text.replace(line, f"\nlazy from {module} import ")
-            yield target, text
+            yield "services/" + target, text
+
+        # Reuse the existing Qt native event filter and only notify the bar
+        # targeted by the WM. No global input hook or per-frame state queries.
+        bar = prefix.removesuffix("services/") + "bar/"
+        appbar = source.read(bar + "appbar.py").decode("utf-8")
+        window = source.read(bar + "window.py").decode("utf-8")
+        marker = 'WM_TASKBARCREATED = RegisterWindowMessage("TaskbarCreated")'
+        branch = "                if msg.message == WM_TASKBARCREATED:"
+        signal = "    cli_requested = pyqtSignal(str, str)"
+        if appbar.count(marker) != 1 or appbar.count(branch) != 1 or window.count(signal) != 1:
+            raise ValueError("Unexpected YASB appbar event contract")
+        appbar = appbar.replace(marker, marker + '\nWM_PAN = RegisterWindowMessage("CosmicBar.WorkspacePan.v1")')
+        appbar = appbar.replace(branch, """                if WM_PAN and msg.message == WM_PAN:
+                    bar = self._bars.get(msg.hwnd)
+                    if bar is not None and 0 <= msg.wParam <= 65535 and 0 <= msg.lParam <= 10002:
+                        bar.workspacePan.emit(msg.wParam, msg.lParam)
+                elif msg.message == WM_TASKBARCREATED:""")
+        yield "bar/appbar", appbar
+        yield "bar/window", window.replace(signal, signal + "\n    workspacePan = pyqtSignal(int, int)")
 
 
 def patch_library(library: Path, patch_source: Path, source_zip: Path | None = None) -> None:
@@ -56,14 +75,14 @@ def patch_library(library: Path, patch_source: Path, source_zip: Path | None = N
         with ZipFile(library) as original:
             entries = original.namelist()
             checksums = {entry.filename: entry.CRC for entry in original.infolist()}
-            sources = {target: patch_source / f"{module}.py" for module, target in MODULES.items()}
+            sources = {"services/" + target: patch_source / f"{module}.py" for module, target in MODULES.items()}
             if source_zip is not None:
                 for target, text in deferred_sources(source_zip):
                     filename = tmp / (target.replace("/", "_") + ".py")
                     filename.write_text(text, encoding="utf-8", newline="\n")
                     sources[target] = filename
             for target, source_path in sources.items():
-                filename = f"core/services/{target}.pyc"
+                filename = f"core/{target}.pyc"
                 previous = original.read(filename)
                 if previous[:4] != importlib.util.MAGIC_NUMBER:
                     raise RuntimeError("The frozen YASB build has a different Python bytecode version.")

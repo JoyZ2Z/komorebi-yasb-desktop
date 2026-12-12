@@ -108,7 +108,7 @@ function Install-YasbRuntime {
         Get-VerifiedDownload "https://codeload.github.com/amnweb/yasb/zip/$sha" "$Cache/yasb-src.zip" 'BC8CDAEBFE00C8C8D66593124BF3E3B61BB21B7C6A7D1B78B8E367CD9CA6B8DF'
     } catch {
         if (!$Msi) { throw }
-        Write-Warning 'Verified sources unavailable. Using the MSI without optional startup optimization.'
+        Write-Warning 'Verified sources unavailable. Using the MSI with discrete workspace animations and without deferred widget imports.'
         $sourceArgs = @()
     }
     if ($Msi) {
