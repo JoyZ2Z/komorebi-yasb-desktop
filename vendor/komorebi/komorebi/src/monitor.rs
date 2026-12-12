@@ -395,11 +395,17 @@ impl Monitor {
             bail!("cannot move native maximized window to another monitor or workspace");
         }
 
-        let foreground_hwnd = WindowsApi::foreground_window()?;
-        let floating_window_index = workspace
-            .floating_windows()
-            .iter()
-            .position(|w| w.hwnd == foreground_hwnd);
+        // A desktop transition can temporarily leave Windows with no foreground HWND.
+        // Pure tiled moves need no Win32 focus query. Never guess when floats exist.
+        let floating_window_index = if workspace.floating_windows().is_empty() {
+            None
+        } else {
+            let foreground_hwnd = WindowsApi::foreground_window()?;
+            workspace
+                .floating_windows()
+                .iter()
+                .position(|w| w.hwnd == foreground_hwnd)
+        };
 
         if let Some(idx) = floating_window_index {
             if let Some(window) = workspace.floating_windows_mut().remove(idx) {

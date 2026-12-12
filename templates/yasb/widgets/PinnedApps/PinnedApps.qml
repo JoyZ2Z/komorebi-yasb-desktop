@@ -33,9 +33,6 @@ Item {
                 hoverEnabled: true
                 Accessible.name: modelData.name
                 onClicked: Qt.openUrlExternally(Qt.resolvedUrl(modelData.shortcut))
-                ToolTip.visible: hovered
-                ToolTip.text: modelData.name
-                ToolTip.delay: 600
                 background: Rectangle {
                     radius: 4
                     color: button.hovered || button.visualFocus

@@ -1,5 +1,6 @@
 pragma ComponentBehavior: Bound
 
+import QtQml.Models
 import QtQuick
 import QtQuick.Controls
 import Yasb
@@ -29,7 +30,7 @@ Item {
         property bool showVolume: false
         property bool showNetwork: false
         // Process names without .exe, matched case-insensitively (for example, ["discord"]).
-        property list<string> hideIcons: []
+        property list<string> hideIcons: ["PCManagerTray", "ControlCenterTrayUI"]
         property list<string> moreProcesses: [
             "PCManagerTray", "PixPin", "wallpaper32", "wallpaper64", "Ditto",
             "ControlCenterTrayUI", "DisplayMagician", "thide", "PrivateScreenCast",
@@ -508,7 +509,14 @@ Item {
             Repeater {
                 id: repeater
 
-                model: trayGrid.icons
+                model: SortFilterProxyModel {
+                    model: trayGrid.icons
+                    filters: ValueFilter {
+                        roleName: "tip"
+                        value: "电脑投屏"
+                        inverted: true
+                    }
+                }
                 delegate: TrayButton {
                     dropArea: trayGrid
                     padding: popup.iconPadding

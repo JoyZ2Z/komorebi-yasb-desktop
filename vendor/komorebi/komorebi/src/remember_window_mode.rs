@@ -14,7 +14,7 @@ type Decisions = BTreeMap<String, bool>;
 
 enum Request {
     Save(PathBuf, String, bool),
-    Flush(mpsc::Sender<()>),
+    Flush(mpsc::Sender<bool>),
 }
 
 static QUEUE: OnceLock<mpsc::Sender<Request>> = OnceLock::new();
@@ -52,10 +52,14 @@ pub(crate) fn queue(config: &Path, window: Window, tiled: bool) {
 pub fn flush() {
     if let Some(worker) = QUEUE.get() {
         let (done, ack) = mpsc::channel();
-        if worker.send(Request::Flush(done)).is_ok()
-            && ack.recv_timeout(Duration::from_secs(3)).is_err()
-        {
-            tracing::warn!("timed out while saving pending window modes");
+        if worker.send(Request::Flush(done)).is_err() {
+            tracing::warn!("window-mode writer unavailable");
+            return;
+        }
+        match ack.recv_timeout(Duration::from_secs(6)) {
+            Ok(true) => {}
+            Ok(false) => tracing::warn!("unsaved window modes at shutdown"),
+            Err(error) => tracing::warn!("window-mode flush did not complete: {error}"),
         }
     }
 }
@@ -84,7 +88,7 @@ fn save_batches(rx: mpsc::Receiver<Request>) {
             }
         });
         if let Some(done) = flush {
-            let _ = done.send(());
+            let _ = done.send(pending.is_empty());
         }
         // Failed writes stay queued for the next change or a graceful stop.
         // With no changes there is no timer and no PowerShell process.
@@ -97,6 +101,9 @@ fn save(config: &Path, decisions: &Decisions) -> color_eyre::Result<()> {
         .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
     let pwsh = program_files.join(r"PowerShell\7\pwsh.exe");
     let script = config.with_file_name("save-komorebi-window-modes.ps1");
+    if !script.is_file() {
+        color_eyre::eyre::bail!("mode writer missing: {}", script.display());
+    }
     let payload = serde_json::to_vec(decisions)?;
     let mut child = Command::new(pwsh)
         .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-File"])
@@ -106,22 +113,31 @@ fn save(config: &Path, decisions: &Decisions) -> color_eyre::Result<()> {
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::null())
         .spawn()?;
-    let written = child
+    // The process handle signals once. No try_wait loop. Write in parallel so
+    // a stalled child that never opens stdin cannot pin the whole queue.
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+    use windows::Win32::System::Threading::WaitForSingleObject;
+    let mut input = child
         .stdin
         .take()
-        .map(|mut input| input.write_all(&payload));
-    let output = child.wait_with_output()?;
-    if let Some(written) = written {
-        written?;
+        .ok_or_else(|| color_eyre::eyre::eyre!("missing child stdin"))?;
+    let writer = std::thread::spawn(move || input.write_all(&payload));
+    // SAFETY: child owns the open process handle until after the wait.
+    let ready = unsafe { WaitForSingleObject(HANDLE(child.as_raw_handle()), 4500) };
+    if ready != WAIT_OBJECT_0 {
+        child.kill()?;
+        let _ = child.wait();
+        color_eyre::eyre::bail!("window-mode writer exceeded its deadline");
     }
-    if !output.status.success() {
-        color_eyre::eyre::bail!(
-            "PowerShell 7 exited with {}: {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
+    let status = child.wait()?;
+    writer
+        .join()
+        .map_err(|_| color_eyre::eyre::eyre!("mode writer input failed"))??;
+    if !status.success() {
+        color_eyre::eyre::bail!("window-mode writer exited with {status}");
     }
     Ok(())
 }

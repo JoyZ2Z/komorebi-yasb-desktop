@@ -9,13 +9,7 @@ $Root = [IO.Path]::GetFullPath($Root)
 $actions = Get-PortableStartupActions $Root
 $owned = @{}
 foreach ($name in $actions.Keys) { $owned[$name] = Get-OwnedPortableTask $Root $name }
-foreach ($relative in 'runtime/bin/KomorebiStartup.exe','runtime/bin/komorebi.exe','runtime/bin/whkd.exe',
-    'runtime/bin/KomorebiTouchpadPan.exe','runtime/WorkspacePanTrial.ps1','runtime/Start-Yasb.ps1',
-    'profiles/komorebi/komorebi.json','profiles/komorebi/whkdrc','yasb/app/yasb.exe','previous-touchpad.json') {
-    if (!(Test-Path -LiteralPath (Join-Path $Root $relative) -PathType Leaf)) {
-        throw "Missing $relative. Run setup.cmd into a new directory to rebuild the installation."
-    }
-}
+Assert-DesktopPayload -Root $Root -Restoring
 $record = Get-Content -LiteralPath (Join-Path $Root 'previous-touchpad.json') -Raw | ConvertFrom-Json -AsHashtable
 if (!$record.Applied) { throw 'This installation has no saved touchpad settings. Run setup.cmd to install the current version.' }
 if (!$PSCmdlet.ShouldProcess($Root, 'Restore logon tasks and touchpad settings for this installation')) { return }
@@ -31,9 +25,14 @@ try {
             $current = $task.Actions[0]
             $different = $current.Execute -ne $action.Execute -or $current.Arguments -ne $action.Arguments -or
                 $current.WorkingDirectory -ne $action.WorkingDirectory
-            if (!$different -and $task.Settings.Enabled) { continue }
+            $priorityChanged = $task.Settings.Priority -ne 4
+            if (!$different -and !$priorityChanged -and $task.Settings.Enabled) { continue }
             $rollback[$name] = Export-ScheduledTask -TaskPath '\' -TaskName $name
-            if ($different) { $null = Set-ScheduledTask -TaskPath '\' -TaskName $name -Action $action }
+            if ($different -or $priorityChanged) {
+                $settings = $task.Settings
+                $settings.Priority = 4
+                $null = Set-ScheduledTask -TaskPath '\' -TaskName $name -Action $action -Settings $settings
+            }
             if (!$task.Settings.Enabled) { $null = Enable-ScheduledTask -TaskPath '\' -TaskName $name }
         } else {
             $null = Register-PortableStartupTask $name $action
@@ -61,5 +60,5 @@ if (!$NoStart) {
         $task = Get-ScheduledTask -TaskPath '\' -TaskName $name
         if ($task.State -ne 'Running') { Start-ScheduledTask -InputObject $task }
     }
-}
-Write-Host "Restored startup for $Root."
+    Wait-DesktopReady $Root
+} else { Write-Host "Startup configured for $Root. Launch deferred." }

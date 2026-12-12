@@ -22,6 +22,22 @@ const CM_PER_VIEW: f64 = 4.0;
 
 static MANAGER: OnceLock<Weak<Mutex<WindowManager>>> = OnceLock::new();
 
+// Location changes are delivered on the WinEvent thread. Wake at most
+// one waiter while staging; the high-volume move path never blocks.
+static STAGING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static POSITIONED: OnceLock<(
+    crossbeam_channel::Sender<()>,
+    crossbeam_channel::Receiver<()>,
+)> = OnceLock::new();
+
+pub(crate) fn position_changed() {
+    if STAGING.load(std::sync::atomic::Ordering::Relaxed)
+        && let Some((tx, _)) = POSITIONED.get()
+    {
+        let _ = tx.try_send(());
+    }
+}
+
 pub(crate) fn register(manager: &Arc<Mutex<WindowManager>>) {
     let _ = MANAGER.set(Arc::downgrade(manager));
 }
@@ -317,9 +333,16 @@ impl WindowManager {
                 actual.left.abs_diff(target.left) <= 1 && actual.top.abs_diff(target.top) <= 1
             })
         };
-        let deadline = std::time::Instant::now() + Duration::from_millis(12);
-        while !prepared.iter().all(staged) && std::time::Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(1));
+        if !prepared.iter().all(staged) {
+            let (_, rx) = POSITIONED.get_or_init(|| crossbeam_channel::bounded(1));
+            let deadline = std::time::Instant::now() + Duration::from_millis(12);
+            STAGING.store(true, std::sync::atomic::Ordering::Relaxed);
+            while std::time::Instant::now() < deadline && !prepared.iter().all(staged) {
+                if rx.recv_deadline(deadline).is_err() {
+                    break;
+                }
+            }
+            STAGING.store(false, std::sync::atomic::Ordering::Relaxed);
         }
         prepared.retain(|pair| {
             if staged(pair) {

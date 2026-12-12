@@ -1231,9 +1231,11 @@ Item {
                     width: Math.min(appIcon.width + 8, button.width, button.height)
                     height: width
                     radius: taskbar.settings.buttonRadius
+                    // The viewport owns Scrolling tile highlights while Windows focus catches up.
                     color: button.flashing ? "transparent"
                         : tap.pressed ? taskbar.settings.pressedColor
-                        : button.active && !(viewportFrame.visible && viewportFrame.keys.has(button.key))
+                        : button.active && (taskbar.vertical || !taskbar.columnOrder.includes(button.activeWindow.hwnd))
+                            && !(viewportFrame.visible && viewportFrame.keys.has(button.key))
                             ? taskbar.settings.selectedColor
                         : hover.hovered && taskbar.draggedKey === "" ? taskbar.settings.hoverColor : "transparent"
 

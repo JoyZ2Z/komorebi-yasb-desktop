@@ -1,6 +1,6 @@
 # Komorebi + YASB 桌面配置
 
-这套配置复现 2026 年 12 月 11 日验证过的 Windows 11 x64 桌面。工作区 I 默认双列 Scrolling，其他工作区默认 Vertical Stack。Cosmic 风格顶栏用连起来的浅色高亮标记当前视口，并在应用全屏时自动避让。托盘的「更多」默认折叠。包含同区与跨区 Alt+Tab、三指横纵跟手、纵滑入场透明度、边缘拖动实时调整和 Scrolling 列宽恢复。
+这套配置复现 2026 年 12 月 12 日验证过的 Windows 11 x64 桌面。工作区 I 默认双列 Scrolling，其他工作区默认 Vertical Stack。Cosmic 风格顶栏用连起来的浅色高亮标记当前视口，并在应用全屏时自动避让。托盘的「更多」默认折叠。包含同区与跨区 Alt+Tab、三指横纵跟手、纵滑入场透明度、边缘拖动实时调整和 Scrolling 列宽恢复。
 
 ## 安装
 
@@ -12,7 +12,7 @@ cd komorebi-yasb-desktop
 .\setup.cmd
 ```
 
-安装位置默认为 `%LOCALAPPDATA%\KomoDesk`。首次运行需要联网，并可能出现 Visual Studio Build Tools 的 UAC 提示。安装脚本用 Rust 1.96.0 构建 Komorebi 及三个辅助程序，从官方发行包取得 whkd 0.2.10，再用 Python 3.15 构建固定的 YASB 3.0.0 Dev。下载和构建缓存放在同级的 `KomoDesk-build-cache`，便于重试。`Komorebi DWM` 登录任务直接调用 `KomorebiStartup.exe`。它在桌面就绪后静默启动 Komorebi、whkd 和触控板桥，PowerShell 7 在准备完成后退出。`YASB Reborn` 独立启动并连接 Komorebi。
+安装位置默认为 `%LOCALAPPDATA%\KomoDesk`。首次运行需要联网，并可能出现 Visual Studio Build Tools 的 UAC 提示。安装脚本用 Rust 1.96.0 构建 Komorebi 及三个辅助程序，从官方发行包取得 whkd 0.2.10，再用 Python 3.15 构建固定的 YASB 3.0.0 Dev。下载和构建缓存放在同级的 `KomoDesk-build-cache`，便于重试。`Komorebi DWM` 登录任务直接调用 `KomorebiStartup.exe`。它在桌面就绪后静默启动 Komorebi、whkd 和触控板桥，正常冷启动由 C# 直接拉起，PowerShell 7 用于恢复、重载快捷键及合并写入模式偏好。`YASB Reborn` 独立启动并连接 Komorebi。
 
 如果有旧快照中的官方 YASB 安装包，可以跳过 YASB 的源码构建。脚本会校验它是已验证的原包。
 
@@ -55,3 +55,12 @@ cd komorebi-yasb-desktop
 - [Komorebi 上游基线 72aa4c97](https://github.com/LGUG2Z/komorebi/tree/72aa4c97ade72b802a008bdba4bf59cca04df665) · [随源码保留的许可](vendor/komorebi/LICENSE.md)
 - [YASB 固定提交 6c57d5f0](https://github.com/amnweb/yasb/tree/6c57d5f04035bdf2ca7da714ce5ff43fac276882) · [YASB 许可](THIRD_PARTY/YASB-LICENSE.txt)
 - [whkd v0.2.10](https://github.com/LGUG2Z/whkd/releases/tag/v0.2.10) · [Nerd Fonts v3.5.1](https://github.com/ryanoasis/nerd-fonts/releases/tag/v3.5.1) · [Python 3.15.0 NuGet 包](https://www.nuget.org/packages/python/3.15.0)
+
+## 稳定性和验证
+
+- 正常登录使用事件等待。启动器、触控板桥、快捷键和窗口管理器分别保持一个实例。两项启动任务优先级为 4。额外应用只会从本机已有的快捷方式启动，仓库不分发用户的快捷方式。
+- 标准布局使用 runtime/bin 和 profiles。旧版分目录桌面可以用同一份 KomorebiStartup.cs 加编译选项 /define:LEGACY_LAYOUT，沿用其原有任务、工具路径和恢复脚本。普通安装不要启用该选项。
+- 便携版程序可传入 -OneCommanderExe、-CodexExe 和 -LxMusicExe。未识别的可选应用会给出警告。Alt+T 使用配置旁的 save-komorebi-window-modes.ps1 批量保存，Alt+Shift+T 仍然是临时切换。
+- 安装及恢复会先检查必要文件。正常启动后检查进程、管理器状态、手势桥及 YASB 首个有效监视器快照。-NoStart 只配置，延后运行验证。-PrepareOnly 可在新目录预览配置，不会注册登录任务。
+- 在仓库根目录运行 Python 3.15 的 `python -I -B tests/test_feed.py` 和 Node.js 的 `node tests/stack-actions.cjs` 可离线回放状态及模拟焦点切换。两者只用于开发测试。用 PowerShell 7 运行 `./tests/Test-Portable.ps1 -Root <隔离目录>` 可检查已准备的配置及缺件拦截，成品目录加 `-Built`。
+- Rust 源码在 vendor/komorebi，使用 Rust 1.96 MSVC 和 Cargo.lock。窗口管理集成测试可能操作桌面，应在专用 Windows 测试会话中执行。发布前验证普通切焦点、快速三指往返、取消、跨区 Alt+Tab、单列拆分、Stack、全屏恢复及 YASB 断开重连。

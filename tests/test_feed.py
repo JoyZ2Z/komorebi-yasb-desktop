@@ -1,5 +1,5 @@
 """Replay unmodified live listener/feed methods in memory. No GUI, pipe or command."""
-import ast,json,logging,ctypes
+import ast,json,logging,ctypes,os
 from pathlib import Path
 from types import SimpleNamespace as NS
 folder=Path(__file__).resolve().parents[1]/'patches/yasb'
@@ -7,7 +7,7 @@ def method(file, name):
     tree=ast.parse((folder/(file+'.py')).read_text(encoding='utf-8-sig'))
     node,=[m for m in ast.walk(tree) if isinstance(m,ast.FunctionDef) and m.name==name]
     node.decorator_list=[]
-    env=dict(json=json,logging=logging,create_string_buffer=ctypes.create_string_buffer,
+    env=dict(os=os,logger=logging,json=json,logging=logging,create_string_buffer=ctypes.create_string_buffer,
              as_node=lambda x:x if isinstance(x,dict) else None,as_list=lambda x:x if isinstance(x,list) else None)
     exec(compile(ast.Module([node],type_ignores=[]),file,'exec'),env)
     return env[name]
@@ -15,7 +15,7 @@ listen=method('event_listener','_listen')
 receive=method('workspaces','_receive')
 def run(phases,active=None):
     result=[]
-    feed=NS(_stopping=False,viewport_state=None,_publish=NS(isActive=lambda:True))
+    feed=NS(_stopping=False,state=None,viewport_state=None,_publish=NS(isActive=lambda:True))
     def emit(value):
         receive(feed,value)
         result.append((feed.viewport_state or {}).get('i'))
@@ -27,7 +27,7 @@ def run(phases,active=None):
             return None
         i,phase=pair
         ev={'type':'PanGesture','content':phase} if phase else {'type':'FocusChange'}
-        return json.dumps({'event':ev,'state':{'monitors':{'elements':[]},'i':i,**({'pan_active':active[i]} if active is not None else {})}}).encode()
+        return json.dumps({'event':ev,'state':{'monitors':{'elements':[{}]},'i':i,**({'pan_active':active[i]} if active is not None else {})}}).encode()
     obj=NS(buffer_size=128,_app_running=True,pipe=1,_create_pipe=lambda:None,
            _wait_until_komorebi_online=lambda:None,_close_pipe=lambda:None,
            _read_message=read,state_changed=NS(emit=emit))

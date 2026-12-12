@@ -4,25 +4,38 @@ function Find-ExistingFile {
 }
 
 function New-PinnedApps {
-    param([string] $Directory)
+    param([string] $Directory, [string] $OneCommanderExe, [string] $CodexExe)
     Add-Type -AssemblyName System.Drawing
     $shell = New-Object -ComObject WScript.Shell
     $startApps = @(Get-StartApps -ErrorAction SilentlyContinue)
     $program32 = [Environment]::GetFolderPath('ProgramFilesX86')
+    $terminal = Find-ExistingFile @("$env:LOCALAPPDATA/Microsoft/WindowsApps/wt.exe")
+    $termArgs = if ($terminal) { '"' + (Join-Path $PSHOME pwsh.exe) + '"' } else { '' }
     $catalog = @(
         @{ Key='onecommander'; Name='One Commander'; Label='OC'; Pattern='(?i)one\s*commander'; Paths=@(
-            "$env:LOCALAPPDATA/Programs/OneCommander/OneCommander.exe", "$env:ProgramFiles/OneCommander/OneCommander.exe") }
+            $OneCommanderExe, "$env:LOCALAPPDATA/Programs/OneCommander/OneCommander.exe", "$env:ProgramFiles/OneCommander/OneCommander.exe") }
         @{ Key='vscode'; Name='Visual Studio Code'; Label='VS'; Pattern='(?i)^Visual Studio Code$'; Paths=@(
             "$env:LOCALAPPDATA/Programs/Microsoft VS Code/Code.exe", "$env:ProgramFiles/Microsoft VS Code/Code.exe") }
-        @{ Key='terminal'; Name='PowerShell 7'; Label='PS'; Pattern='(?!)'; Paths=@("$PSHOME/pwsh.exe") }
+        @{ Key='terminal'; Name='PowerShell 7'; Label='PS'; Pattern='(?!)'; Paths=@($terminal,"$PSHOME/pwsh.exe"); Arguments=$termArgs }
         @{ Key='edge'; Name='Microsoft Edge'; Label='E'; Pattern='(?i)^Microsoft Edge$'; Paths=@(
             "$program32/Microsoft/Edge/Application/msedge.exe", "$env:ProgramFiles/Microsoft/Edge/Application/msedge.exe"); Arguments='--profile-directory=Default' }
-        @{ Key='codex'; Name='Codex'; Label='Cx'; Pattern='(?i)^Codex$'; Paths=@("$env:LOCALAPPDATA/Programs/Codex/Codex.exe") }
+        @{ Key='codex'; Name='Codex'; Label='Cx'; Pattern='(?i)^Codex$'; Paths=@($CodexExe,"$env:LOCALAPPDATA/Programs/Codex/Codex.exe") }
     )
     foreach ($entry in $catalog) {
         $app = $startApps | Where-Object Name -match $entry.Pattern | Select-Object -First 1
         $exe = Find-ExistingFile $entry.Paths
-        if (!$exe -and !$app) { continue }
+        if (!$app -and !$exe -and $entry.Key -eq 'codex') {
+            $package = Get-AppxPackage -Name 'OpenAI.Codex' -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($package) {
+                $app = [pscustomobject]@{ AppID = "$($package.PackageFamilyName)!App" }
+            } elseif (Test-Path -LiteralPath "$env:LOCALAPPDATA/Microsoft/WindowsApps/OpenAI.Codex_2p2nqsd0c76g0") {
+                $app = [pscustomobject]@{ AppID = 'OpenAI.Codex_2p2nqsd0c76g0!App' }
+            }
+        }
+        if (!$exe -and !$app) {
+            Write-Warning "Optional shortcut omitted: $($entry.Name). Install the app or supply its executable during setup."
+            continue
+        }
         $link = $shell.CreateShortcut((Join-Path $Directory "$($entry.Key).lnk"))
         if ($exe) {
             $link.TargetPath = $exe
@@ -71,10 +84,10 @@ function New-PinnedApps {
 }
 
 function Write-DesktopProfiles {
-    param([string] $Repo, [string] $Stage, [string] $Root, [string] $LxMusicExe)
+    param([string] $Repo, [string] $Stage, [string] $Root, [string] $LxMusicExe, [string] $OneCommanderExe, [string] $CodexExe)
     $profiles = Join-Path $Stage profiles
     Copy-Item -LiteralPath "$Repo/templates/komorebi","$Repo/templates/yasb" -Destination $profiles -Recurse
-    $pins = @(New-PinnedApps (Join-Path $profiles 'yasb/widgets/PinnedApps'))
+    $pins = @(New-PinnedApps (Join-Path $profiles 'yasb/widgets/PinnedApps') $OneCommanderExe $CodexExe)
     $pinJson = ConvertTo-Json -InputObject $pins -Compress
     $lx = Find-ExistingFile @($LxMusicExe, "$env:LOCALAPPDATA/Programs/lx-music-desktop/lx-music-desktop.exe", "$env:ProgramFiles/lx-music-desktop/lx-music-desktop.exe")
     if ($LxMusicExe -and !$lx) { throw 'The LX Music executable supplied with -LxMusicExe was not found.' }

@@ -155,6 +155,26 @@ fn handle_notifications(wm: Arc<Mutex<WindowManager>>) -> color_eyre::Result<()>
     Ok(())
 }
 
+// Coalesce shell hide/destroy bursts. A low-rate fallback still covers
+// applications that disappear without a WinEvent.
+static WAKE: OnceLock<(Sender<()>, Receiver<()>)> = OnceLock::new();
+
+pub(crate) fn wake() {
+    if let Some((tx, _)) = WAKE.get() {
+        let _ = tx.try_send(());
+    }
+}
+
+#[test]
+fn orphan_wake_bursts_are_bounded() {
+    let pair = WAKE.get_or_init(|| crossbeam_channel::bounded(1));
+    for _ in 0..100 {
+        wake();
+    }
+    assert_eq!(pair.1.len(), 1);
+    assert!(pair.1.try_recv().is_ok());
+}
+
 fn watch_for_orphans(known_hwnds: HashMap<isize, (usize, usize)>) {
     // Cache current hwnds
     {
@@ -192,7 +212,11 @@ fn find_orphans() -> color_eyre::Result<()> {
     tracing::info!("watching");
 
     loop {
-        std::thread::sleep(Duration::from_millis(20));
+        let (_, rx) = WAKE.get_or_init(|| crossbeam_channel::bounded(1));
+        if rx.recv_timeout(Duration::from_secs(1)).is_ok() {
+            std::thread::sleep(Duration::from_millis(20));
+            let _ = rx.try_recv();
+        }
         let hiding_behaviour = *HIDING_BEHAVIOUR.lock();
 
         let mut cache = HWNDS_CACHE.lock();

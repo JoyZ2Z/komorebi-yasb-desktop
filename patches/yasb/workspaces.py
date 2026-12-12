@@ -1,4 +1,5 @@
 import logging
+import os
 from typing import Any
 
 from PyQt6.QtCore import QCoreApplication, QObject, QTimer, pyqtProperty, pyqtSignal, pyqtSlot
@@ -68,6 +69,8 @@ class _WorkspaceFeed(QObject):
         elements = as_list(monitors.get("elements")) if monitors is not None else None
         if state is not None and elements is None:
             return
+        if self.state is None and snapshot is not None and elements:
+            logger.info("Workspace snapshot accepted for YASB pid=%d monitors=%d", os.getpid(), len(elements))
         self.state = snapshot
         if snapshot is None or not snapshot.get("_yasb_pan_in_progress", False):
             self.viewport_state = snapshot

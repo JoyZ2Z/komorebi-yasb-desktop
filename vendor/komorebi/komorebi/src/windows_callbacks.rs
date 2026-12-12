@@ -171,13 +171,20 @@ pub extern "system" fn win_event_hook(
         return;
     }
 
+    if matches!(winevent, WinEvent::ObjectHide | WinEvent::ObjectDestroy) {
+        crate::reaper::wake();
+    }
+
     // a window the user has hold of by an edge is laid out around as it is dragged
     match winevent {
         WinEvent::SystemMoveSizeStart => crate::live_resize::taken_hold_of(hwnd.0 as isize),
         WinEvent::SystemMoveSizeEnd | WinEvent::ObjectDestroy => {
             crate::live_resize::let_go(hwnd.0 as isize);
         }
-        WinEvent::ObjectLocationChange => crate::live_resize::window_moved(hwnd.0 as isize),
+        WinEvent::ObjectLocationChange => {
+            crate::workspace_pan::position_changed();
+            crate::live_resize::window_moved(hwnd.0 as isize);
+        }
         _ => {}
     }
 

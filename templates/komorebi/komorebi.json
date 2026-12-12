@@ -128,7 +128,6 @@
       {"kind":"Exe","id":"PotPlayerMini64.exe","matching_strategy":"DoesNotEqual"},
       {"kind":"Exe","id":"anich.exe","matching_strategy":"DoesNotEqual"},
       {"kind":"Exe","id":"LTspice.exe","matching_strategy":"DoesNotEqual"},
-      {"kind":"Exe","id":"OneCommander.exe","matching_strategy":"DoesNotEqual"},
       {"kind":"Exe","id":"ChatGPT.exe","matching_strategy":"DoesNotEqual"}
     ],
     [

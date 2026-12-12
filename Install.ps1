@@ -5,6 +5,8 @@ param(
     [string] $YasbMsi,
     [string] $PythonExe,
     [string] $LxMusicExe,
+    [string] $OneCommanderExe,
+    [string] $CodexExe,
     [switch] $PrepareOnly,
     [switch] $BuildOnly,
     [switch] $NoStart
@@ -47,7 +49,7 @@ Copy-Item -LiteralPath "$PSScriptRoot/runtime/WorkspacePanTrial.ps1","$PSScriptR
 Copy-Item -LiteralPath "$PSScriptRoot/scripts/Native.ps1" -Destination "$stage/scripts"
 Copy-Item -LiteralPath "$PSScriptRoot/templates/windows-touchpad.json" -Destination "$stage/profiles"
 try {
-    Write-DesktopProfiles $PSScriptRoot $stage $Root $LxMusicExe
+    Write-DesktopProfiles $PSScriptRoot $stage $Root $LxMusicExe $OneCommanderExe $CodexExe
     if (!$PrepareOnly) {
         $null = New-Item -ItemType Directory -Path $cache -Force
         Write-Host 'Building the frozen Komorebi source...'
@@ -67,6 +69,7 @@ try {
         Install-YasbRuntime $cache "$stage/yasb/app" $YasbMsi $PythonExe
         Get-DesktopFonts $cache "$stage/fonts"
     }
+    Assert-DesktopPayload -Root $stage -ProfilesOnly:$PrepareOnly
     Move-Item -LiteralPath $stage -Destination $Root
 } catch {
     Write-Warning "Setup stopped. The staging directory for inspection is $stage."
@@ -102,8 +105,9 @@ try {
     }
     throw
 }
-Write-Host "Installed at $Root"
+Write-Host "Configured at $Root"
 if (!$NoStart) {
     Start-ScheduledTask -TaskName $taskNames[0]
     Start-ScheduledTask -TaskName $taskNames[1]
+    Wait-DesktopReady $Root
 }

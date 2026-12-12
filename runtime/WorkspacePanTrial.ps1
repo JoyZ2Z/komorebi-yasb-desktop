@@ -37,7 +37,7 @@ if ($Mode -eq 'Stop' -and !$ManagedCleanup) {
     if ($taskHost -and [Threading.EventWaitHandle]::TryOpenExisting('Local\PortableKomorebiDesktopHalt', [ref]$stop)) {
         $null = $taskHost.Handle
         try { $null = $stop.Set() } finally { $stop.Dispose() }
-        if (!$taskHost.WaitForExit(35000) -or $taskHost.ExitCode -ne 0) {
+        if (!$taskHost.WaitForExit(65000) -or $taskHost.ExitCode -ne 0) {
             throw 'The Komorebi startup host did not stop cleanly.'
         }
         $deadline = [DateTime]::UtcNow.AddSeconds(3)
