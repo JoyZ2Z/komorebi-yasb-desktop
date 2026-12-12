@@ -568,6 +568,7 @@ internal sealed class TouchpadGesture
             return;
         }
         // Scan Time advances in tenths of a millisecond and wraps at 16 bits.
+        double previousTime = elapsed;
         int ticks = unchecked((ushort)(sample.ScanTime - lastScanTime));
         elapsed += ticks > 0 && ticks <= 2500 ? ticks / 10.0 : Math.Max(0, milliseconds - lastWallTime);
         lastScanTime = sample.ScanTime;
@@ -577,12 +578,24 @@ internal sealed class TouchpadGesture
             double x = Math.Abs(sample.X - start.X), y = Math.Abs(sample.Y - start.Y);
             if (x < 0.02 && y < 0.02)
                 motionStart = elapsed;
-            if (y >= 0.20 && y > x * 1.35)
+            if (y >= 0.20 && y > x * 1.35 &&
+                (sample.Y - previous.Y) * (sample.Y - start.Y) > 0)
+            {
+                // Only the last sample interval drives the first vertical frame.
+                // Match its time base so a short flick keeps its release velocity.
                 phase = Phase.Vertical;
+                motionStart = previousTime;
+                if ((previous.Y - start.Y) * (sample.Y - start.Y) < 0)
+                    previous.Y = start.Y;
+            }
             else if (x >= 0.20 && x > y * 1.35)
                 phase = Phase.Horizontal;
             else
+            {
+                // Horizontal Pan still uses the original touch-down position.
+                previous.Y = sample.Y;
                 return;
+            }
             emit(PanStream.Begin);
             emit(PanStream.Move(0, 0, motionStart, null));
         }
@@ -729,6 +742,26 @@ internal static class SystemTest
         return new ContactFrame { Count = count, X = x, Y = y, FingerIds = ids };
     }
 
+    private static bool VerticalStart(double sign)
+    {
+        var output = new List<string>();
+        var g = new TouchpadGesture(output.Add);
+        g.Update(Frame(3, 0, 0, 7), 0);
+        g.Update(Frame(3, 0, sign * 0.10, 7), 20);
+        g.Update(Frame(3, 0, sign * 0.19, 7), 38);
+        if (output.Count != 0) return false;
+        g.Update(Frame(3, 0, sign * 0.21, 7), 42);
+        g.Update(Frame(3, 0, sign * 0.23, 7), 46);
+        g.Update(Frame(3, 0, sign * 0.21, 7), 50);
+        g.Update(Frame(0, 0, 0, 0), 55);
+        return output.Count == 6 && output[0] == PanStream.Begin &&
+            output[1] == PanStream.Move(0, 0, 38, null) &&
+            output[2] == PanStream.Move(0, sign * 0.02, 42, null) &&
+            output[3] == PanStream.Move(0, sign * 0.02, 46, null) &&
+            output[4] == PanStream.Move(0, -sign * 0.02, 50, null) && output[5] == PanStream.End;
+    }
+
+
     public static int Run()
     {
         var output = new List<string>();
@@ -775,6 +808,6 @@ internal static class SystemTest
         g.Update(Frame(3, 2, 1, 7), 210);
         g.Update(Frame(0, 0, 0, 0), 220);
         bool extraFingerCancels = output.Count == 4 && output[3] == PanStream.Cancel;
-        return horizontal && vertical && cancelled && fourFingerIgnored && extraFingerCancels ? 0 : 1;
+        return VerticalStart(-1) && VerticalStart(1) && horizontal && vertical && cancelled && fourFingerIgnored && extraFingerCancels ? 0 : 1;
     }
 }
