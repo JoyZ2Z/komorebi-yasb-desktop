@@ -644,11 +644,11 @@ internal sealed class PanStream : IDisposable
         public override EndPoint Create(SocketAddress address) { return this; }
     }
 
-    private static NetworkStream Open()
+    private static NetworkStream Open(out Socket socket)
     {
         var path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "komorebi", "komorebi.sock");
-        var socket = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
+        socket = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
         try
         {
             socket.Connect(new LocalSocket(path));
@@ -665,11 +665,25 @@ internal sealed class PanStream : IDisposable
     {
         try
         {
-            using (var test = Open())
+            Socket socket;
+            using (var test = Open(out socket))
             {
                 byte[] request = Encoding.UTF8.GetBytes("{\"type\":\"State\"}\n");
                 test.Write(request, 0, request.Length);
-                return test.ReadByte() == '{' ? 0 : 2;
+                // A State reply is framed by EOF. Closing on its first byte
+                // resets the peer while it is still writing the snapshot.
+                socket.Shutdown(SocketShutdown.Send);
+                var buffer = new byte[8192];
+                int count;
+                bool started = false;
+                byte last = 0;
+                while ((count = test.Read(buffer, 0, buffer.Length)) > 0)
+                {
+                    if (!started && buffer[0] != '{') return 2;
+                    started = true;
+                    last = buffer[count - 1];
+                }
+                return started && last == '}' ? 0 : 2;
             }
         }
         catch { return 1; }
@@ -682,7 +696,8 @@ internal sealed class PanStream : IDisposable
             if (message == Begin)
             {
                 Dispose();
-                stream = Open();
+                Socket socket;
+                stream = Open(out socket);
                 LastError = null;
             }
             if (stream == null)

@@ -50,7 +50,9 @@ def patch_library(library: Path, patch_source: Path) -> None:
             if archive.testzip() is not None or archive.namelist() != entries:
                 raise RuntimeError("The patched YASB archive failed its integrity check.")
             changed = {entry.filename for entry in archive.infolist() if entry.CRC != checksums[entry.filename]}
-            if changed != replacements.keys():
+            if not changed.issubset(replacements) or any(
+                archive.read(name) != payload for name, payload in replacements.items()
+            ):
                 raise RuntimeError("Unexpected files changed in the YASB archive.")
 
         os.replace(updated, library)

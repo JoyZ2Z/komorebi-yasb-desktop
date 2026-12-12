@@ -26,6 +26,15 @@ internal static class KomorebiStartup
     [DllImport("user32.dll")]
     private static extern uint GetWindowThreadProcessId(IntPtr window, out int pid);
 
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr FindWindow(string className, string title);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsWindowVisible(IntPtr hwnd);
+
+    [DllImport("kernel32.dll")]
+    private static extern ulong GetTickCount64();
+
     private static readonly string Home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
     private static readonly string Bin = Path.Combine(Runtime, "bin");
 #if LEGACY_LAYOUT
@@ -61,40 +70,71 @@ internal static class KomorebiStartup
             using (Process.Start(new ProcessStartInfo(path) {
                 UseShellExecute = true, WindowStyle = ProcessWindowStyle.Hidden, ErrorDialog = false
             })) { }
-            Log("Launched " + name);
+            Log("Launch requested: " + name);
         }
         catch (Exception error) { Log("Optional " + name + ": " + error.Message); }
     }
 
-    // Account for the time already spent starting the shell. Never replay delayed
-    // apps on a later hotkey reload or desktop restart. No recurring timer.
-    private sealed class DelayedApps
+    // Share the supervisor wait. Only the first few seconds of a new launch
+    // may retry thide; a later manual tray exit must stay effective.
+    private sealed class StartupChecks
     {
         private readonly Stopwatch clock = Stopwatch.StartNew();
-        private readonly int[] deadlines = { 60000, 75000 };
-        private readonly string[] names = { "eudic", "DisplayMagician" };
-        private int next;
-        internal DelayedApps(long elapsed)
-        {
-            while (next < deadlines.Length && elapsed >= deadlines[next]) next++;
-            for (int i = next; i < deadlines.Length; i++) deadlines[i] -= (int)elapsed;
-        }
-        internal static DelayedApps ForDesktop()
+        private long displayAt;
+        private long trayAt = -1;
+        private int attempts;
+
+        internal StartupChecks()
         {
             try
             {
                 int pid;
                 GetWindowThreadProcessId(GetShellWindow(), out pid);
                 using (var shell = Process.GetProcessById(pid))
-                    return new DelayedApps(Math.Max(0L, (long)(DateTime.UtcNow - shell.StartTime.ToUniversalTime()).TotalMilliseconds));
+                    displayAt = 75000 - Math.Max(0L, (long)(DateTime.UtcNow - shell.StartTime.ToUniversalTime()).TotalMilliseconds);
             }
-            catch (Exception e) { Log("Shell clock: " + e.Message); return new DelayedApps(0); }
+            catch (Exception e) { Log("Shell clock: " + e.Message); displayAt = 75000; }
+            if (displayAt <= 0 || !File.Exists(Path.Combine(Runtime, "delayed", "DisplayMagician.lnk")))
+                displayAt = -1;
+            if (File.Exists(Path.Combine(Runtime, "thide.lnk")) && !Running("thide"))
+                CheckTray();
         }
+
+        private void CheckTray()
+        {
+            IntPtr tray = FindWindow("Shell_TrayWnd", null);
+            bool running = Running("thide");
+            trayAt = -1;
+            if (running && tray != IntPtr.Zero && !IsWindowVisible(tray))
+            {
+                Log("thide ready: taskbar hidden");
+                return;
+            }
+            if (attempts >= 3)
+            {
+                Log("Optional thide not ready: running=" + running + ", taskbar=" + tray);
+                return;
+            }
+            if (tray != IntPtr.Zero && !running) Shortcut("thide", false);
+            attempts++;
+            trayAt = clock.ElapsedMilliseconds + attempts * 1500;
+        }
+
         internal int TimeoutMs()
         {
-            return next == names.Length ? Timeout.Infinite : (int)Math.Max(0L, deadlines[next] - clock.ElapsedMilliseconds);
+            long due = trayAt < 0 ? displayAt : displayAt < 0 ? trayAt : Math.Min(trayAt, displayAt);
+            return due < 0 ? Timeout.Infinite : (int)Math.Max(0L, due - clock.ElapsedMilliseconds);
         }
-        internal string Take() { return names[next++]; }
+
+        internal void RunDue()
+        {
+            if (trayAt >= 0 && clock.ElapsedMilliseconds >= trayAt) CheckTray();
+            if (displayAt >= 0 && clock.ElapsedMilliseconds >= displayAt)
+            {
+                displayAt = -1;
+                Shortcut("DisplayMagician", true);
+            }
+        }
     }
 
     private static int Main()
@@ -132,7 +172,7 @@ internal static class KomorebiStartup
             }
             if (GetShellWindow() == IntPtr.Zero) throw new InvalidOperationException("Explorer did not become ready");
             Log("Explorer ready");
-            var delayed = DelayedApps.ForDesktop();
+            var delayed = new StartupChecks();
             reason = WaitHandle.WaitAny(stopSignals, 0);
             if (reason != WaitHandle.WaitTimeout) return CompleteStop(reason);
 
@@ -140,7 +180,6 @@ internal static class KomorebiStartup
             try
             {
                 string[] ids;
-                Shortcut("thide", false);
                 try { ids = StartDesktop(); }
                 catch (InvalidOperationException error)
                 {
@@ -166,7 +205,7 @@ internal static class KomorebiStartup
                         {
                             using (var keysExit = new ProcessExit(keys))
                                 reason = WaitHandle.WaitAny(new WaitHandle[] { restore, halt, daemonExit, bridgeExit, reload, keysExit }, delayed.TimeoutMs());
-                            if (reason == WaitHandle.WaitTimeout) { Shortcut(delayed.Take(), true); continue; }
+                            if (reason == WaitHandle.WaitTimeout) { delayed.RunDue(); continue; }
                             if (reason < 2) break;
                             if (reason < 4) throw new InvalidOperationException(reason == 2 ? "Komorebi exited" : "Touchpad bridge exited");
                             if (reason == 5 && recoveredHotkeys && lastRecovery.ElapsedMilliseconds < 10000)
@@ -215,7 +254,7 @@ internal static class KomorebiStartup
     }
 
 #endif
-    private static Process Launch(string path, string arguments, bool capture)
+    private static Process Launch(string path, string arguments, bool capture, string readyToken = null)
     {
         var info = new ProcessStartInfo(path, arguments) {
             WorkingDirectory = Home, UseShellExecute = false, CreateNoWindow = true,
@@ -227,6 +266,7 @@ internal static class KomorebiStartup
         info.EnvironmentVariables["RUST_LOG"] = "warn";
         info.EnvironmentVariables["PATH"] = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
             @"PowerShell\7") + ";" + Tools + ";" + info.EnvironmentVariables["PATH"];
+        if (readyToken != null) info.EnvironmentVariables["KOMOREBI_STARTUP_TOKEN"] = readyToken;
         return Process.Start(info);
     }
 
@@ -245,20 +285,33 @@ internal static class KomorebiStartup
         }
     }
 
-    private static void WaitForDaemon(Process daemon, string cli)
+    private static string StateOption()
     {
-        var wait = Stopwatch.StartNew();
-        while (wait.ElapsedMilliseconds < 12000)
+        // A same-boot restart should retain the layout. HWNDs from before
+        // boot are meaningless even if the OS has recycled their values.
+        string state = Path.Combine(Path.GetTempPath(), "komorebi.state.json");
+        if (File.Exists(state) && File.GetLastWriteTimeUtc(state) <
+            DateTime.UtcNow.AddMilliseconds(-(double)GetTickCount64()))
         {
-            if (daemon.HasExited) throw new InvalidOperationException("Daemon exited before ready");
-            try {
-                string state = Probe(cli, "state", 1500);
-                if (Regex.IsMatch(state, "\"monitors\"\\s*:\\s*\\{[^{}]*?\"elements\"\\s*:\\s*\\[\\s*\\{")) return;
-            }
-            catch (InvalidOperationException) { }
-            daemon.WaitForExit(150);
+            Log("Ignoring pre-boot window handles");
+            return " --clean-state";
         }
-        throw new InvalidOperationException("No active monitor reported");
+        return "";
+    }
+
+    private static void WaitForDaemon(Process daemon, EventWaitHandle ready, string cli)
+    {
+        using (var exited = new ProcessExit(daemon))
+        {
+            int which = WaitHandle.WaitAny(new WaitHandle[] { exited, ready }, 15000);
+            if (which == 0) throw new InvalidOperationException("Daemon exited before ready");
+            if (which == WaitHandle.WaitTimeout) Log("Readiness event timed out, checking the command socket");
+        }
+        // The event prevents probing a socket that has only been bound. Still
+        // require one valid reply, including when recovering an older binary.
+        string state = Probe(cli, "state", 3000);
+        if (!Regex.IsMatch(state, "\"monitors\"\\s*:\\s*\\{[^{}]*?\"elements\"\\s*:\\s*\\[\\s*\\{"))
+            throw new InvalidOperationException("No active monitor reported");
     }
 
     private static string[] StartDesktop()
@@ -301,9 +354,11 @@ internal static class KomorebiStartup
 #endif
         if (!File.Exists(Keys)) throw new FileNotFoundException(Keys);
         Log("Native launch");
-        using (var daemon = Launch(wm, "--config=\"" + config + "\" --workspace-animation", false))
+        string token = Guid.NewGuid().ToString("N");
+        using (var ready = new EventWaitHandle(false, EventResetMode.ManualReset, @"Local\KomorebiReady-" + token))
+        using (var daemon = Launch(wm, "--config=\"" + config + "\" --workspace-animation" + StateOption(), false, token))
         {
-            WaitForDaemon(daemon, cli);
+            WaitForDaemon(daemon, ready, cli);
             Log("Daemon ready");
             Probe(cli, "animation-duration 175", 4000);
             Probe(cli, "animation-duration 140 --animation-type movement", 4000);

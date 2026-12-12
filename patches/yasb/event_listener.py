@@ -51,7 +51,8 @@ class KomorebiEventListener(QThread):
         super().__init__()
         self._komorebic = KomorebiClient()
         self._stop_event = threading.Event()
-        self.pipe_name = f"{pipe_name}-{uuid.uuid1()}"
+        self._pipe_prefix = pipe_name
+        self.pipe_name = ""
         self.buffer_size = buffer_size
         self.pipe: int | None = None
         # Pipe operations wait on _io_event and on _wake, which stop() sets, so the thread sleeps until one of them
@@ -120,6 +121,8 @@ class KomorebiEventListener(QThread):
             pan_in_progress = False
             self._first_snapshot = True
             try:
+                # A delayed subscribe from a previous connection must never open its successor.
+                self.pipe_name = f"{self._pipe_prefix}-{uuid.uuid4()}"
                 self._create_pipe()
                 self._wait_until_komorebi_online()
                 pipe = self.pipe
@@ -169,7 +172,7 @@ class KomorebiEventListener(QThread):
                     should_reconnect = False
                 elif should_reconnect:
                     logging.info("Attempting to reconnect to Komorebi...")
-                    if self._stop_event.wait(3):
+                    if self._stop_event.wait(3 if self._first_snapshot else 0.5):
                         should_reconnect = False
             if not should_reconnect:
                 break
@@ -180,11 +183,12 @@ class KomorebiEventListener(QThread):
             if self._wake:
                 SetEvent(self._wake)
 
-    def _wait(self, pipe: int, overlapped: OVERLAPPED, *, first: bool = False) -> bool:
+    def _wait(self, pipe: int, overlapped: OVERLAPPED, *, first: bool = False, connecting: bool = False) -> bool:
         """Sleeps until the pipe operation completes, True, or stop() is called, False. A stopped operation is
         cancelled and has finished before this returns, as its OVERLAPPED and buffer must outlive it."""
         handles = (HANDLE * 2)(self._io_event, self._wake)
-        result = WaitForMultipleObjects(2, handles, False, 800 if first else INFINITE)
+        timeout = 2500 if connecting else (800 if first else INFINITE)
+        result = WaitForMultipleObjects(2, handles, False, timeout)
         if first and result == 258:  # WAIT_TIMEOUT, older daemons without a subscription snapshot
             self._first_snapshot = False
             # Leave the read outstanding. Do not loop on the CLI while the pipe backs up.
@@ -203,6 +207,8 @@ class KomorebiEventListener(QThread):
         GetOverlappedResult(pipe, byref(overlapped), True)
         if error:
             raise WinError(error)
+        if connecting and result == 258 and self._app_running:
+            raise TimeoutError("Komorebi did not open the subscription pipe")
         return False
 
     def _connect_pipe(self, pipe: int) -> bool:
@@ -216,7 +222,7 @@ class KomorebiEventListener(QThread):
             return True
         if error != ERROR_IO_PENDING:
             raise WinError(error)
-        if not self._wait(pipe, overlapped):
+        if not self._wait(pipe, overlapped, connecting=True):
             return False
         ok, _ = GetOverlappedResult(pipe, byref(overlapped), False)
         if not ok:
@@ -246,12 +252,16 @@ class KomorebiEventListener(QThread):
 
     def _wait_until_komorebi_online(self):
         warned = False
+        retry = 0.25
         while self._app_running:
             # Stays empty while komorebi isn't running, which is no fault, such as after quitting it
             error_message = ""
             if is_process_running("komorebi.exe"):
                 stderr, proc = self._komorebic.wait_until_subscribed_to_pipe(self.pipe_name)
-                if proc.returncode == 0:
+                # The CLI can time out on exit *after* the daemon accepted the
+                # request. Give that pipe one bounded, cancellable wait instead
+                # of resubscribing to the same endpoint and dropping its owner.
+                if proc.returncode == 0 or stderr == b"Komorebi subscription timed out.":
                     break
                 stderr_str = " ".join(stderr.decode("utf-8").replace("\n", " ").replace("\r", " ").split())
                 if "(os error 10061)" not in stderr_str:
@@ -262,8 +272,9 @@ class KomorebiEventListener(QThread):
                 else:
                     logging.info("Komorebi is not running, YASB connects once it starts")
                 warned = True
-            if self._stop_event.wait(5):
+            if self._stop_event.wait(retry):
                 return
+            retry = min(5.0, retry * 2)
 
         if not self._app_running or self.pipe is None:
             return

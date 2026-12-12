@@ -38,6 +38,13 @@ use crate::winevent::WinEvent;
 use crate::workspace::Workspace;
 use crate::workspace::WorkspaceLayer;
 
+// A foreground event can arrive before Show, after Hide, or while rules move
+// a window. Only an explicit switcher selection may revive a minimized owner.
+fn owns_event_target(workspace: &Workspace, hwnd: isize, shell_selection: bool) -> bool {
+    workspace.contains_window(hwnd)
+        || (shell_selection && workspace.minimized_origins.contains_key(&hwnd))
+}
+
 fn should_skip_focus_change(foreground_hwnd: Option<isize>, window_hwnd: isize) -> bool {
     matches!(foreground_hwnd, Some(hwnd) if hwnd != window_hwnd)
 }
@@ -284,7 +291,7 @@ pub fn listen_for_events(wm: Arc<Mutex<WindowManager>>) {
                 if cfg!(debug_assertions) {
                     tracing::error!("{:?}", error)
                 } else {
-                    tracing::error!("{}", error)
+                    tracing::error!(winevent = ?event.winevent(), hwnd = event.hwnd(), "{}", error)
                 }
             }
         }
@@ -762,7 +769,10 @@ impl WindowManager {
                 // minimized or destroyed. Applications that close to the tray also do the same,
                 // and will have is_window() return true, as the process is still running even if
                 // the window is not visible.
-                {
+                // Minimize/Destroy may have already removed it, or we may now be
+                // on another workspace. Don't read metadata or delete a border
+                // for a window no longer owned here. Still retire the move token.
+                if owns_event_target(self.focused_workspace()?, window.hwnd, false) {
                     let tray_and_multi_window_identifiers =
                         TRAY_AND_MULTI_WINDOW_IDENTIFIERS.lock();
                     let regex_identifiers = REGEX_IDENTIFIERS.lock();
@@ -811,6 +821,13 @@ impl WindowManager {
                 already_moved_window_handles.remove(&window.hwnd);
             }
             WindowManagerEvent::FocusChange(_, _) if reconciled_focus => {}
+            WindowManagerEvent::FocusChange(_, window)
+                if !owns_event_target(self.focused_workspace()?, window.hwnd, false) =>
+            {
+                // Keep the common state/notification tail, without changing the
+                // layer, stealing focus from an unmanaged window or retiling.
+                tracing::debug!("focus outside the current workspace: {}", window.hwnd);
+            }
             WindowManagerEvent::FocusChange(_, window) => {
                 if should_skip_focus_change(WindowsApi::foreground_window().ok(), window.hwnd) {
                     tracing::debug!(
@@ -1460,6 +1477,17 @@ impl WindowManager {
     ) -> color_eyre::Result<()> {
         let (m_idx, ws_idx) = reconciliation_pair;
 
+        // Ownership can change between an event being queued and reconciliation.
+        // Never leave the current workspace on the strength of a stale cache hit.
+        if !self
+            .monitors()
+            .get(m_idx)
+            .and_then(|m| m.workspaces().get(ws_idx))
+            .is_some_and(|ws| owns_event_target(ws, window.hwnd, shell_selection))
+        {
+            self.update_known_hwnds();
+            return Ok(());
+        }
         tracing::debug!("performing reconciliation");
         let changed_workspace = self.focused_workspace_idx_for_monitor_idx(m_idx)? != ws_idx;
         if changed_workspace {
@@ -1565,6 +1593,37 @@ mod switcher_workspace_tests {
     use crate::window_manager_event::WindowManagerEvent;
     use crate::winevent::WinEvent;
     use crate::workspace::{Workspace, WorkspaceLayer};
+
+    #[test]
+    fn a_late_hide_after_minimize_keeps_the_remembered_origin() {
+        let mut ws = Workspace::default();
+        ws.floating_windows_mut().push_back(Window::from(-42));
+        ws.remember_minimized_window(-42);
+        ws.floating_windows_mut().clear();
+        assert!(!ws.contains_window(-42));
+        assert!(!super::owns_event_target(&ws, -42, false));
+        assert!(super::owns_event_target(&ws, -42, true));
+    }
+
+    #[test]
+    fn stale_focus_cannot_restore_or_select_unmanaged_windows() {
+        let mut ws = Workspace::default();
+        let mut tile = Container::default();
+        tile.add_window(Window::from(1));
+        ws.insert_container_at_idx(0, tile);
+        ws.floating_windows_mut().push_back(Window::from(2));
+        ws.minimized_origins.insert(3, WorkspaceLayer::Tiling);
+        ws.minimized_origins.insert(4, WorkspaceLayer::Floating);
+        for hwnd in [1, 2] {
+            assert!(super::owns_event_target(&ws, hwnd, false));
+        }
+        for hwnd in [3, 4] {
+            assert!(!super::owns_event_target(&ws, hwnd, false));
+            assert!(super::owns_event_target(&ws, hwnd, true));
+        }
+        assert!(!super::owns_event_target(&ws, 5, true));
+        assert!(!super::owns_event_target(&ws, 5, false));
+    }
 
     #[test]
     fn windows_11_foreground_commits_the_cross_workspace_selection_before_uncloak() {

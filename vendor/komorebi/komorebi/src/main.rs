@@ -199,6 +199,22 @@ struct Opts {
     log_level: LogLevel,
 }
 
+// The launcher owns a per-start event. No readiness polling or incomplete
+// socket queries while the desktop is still being enumerated.
+fn signal_launcher(token: &str) -> windows::core::Result<()> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{EVENT_MODIFY_STATE, OpenEventW, SetEvent};
+    let name = windows::core::HSTRING::from(format!("Local\\KomorebiReady-{token}"));
+    // SAFETY: name is alive through OpenEventW. We own the returned handle
+    // and close it once, including on a failed SetEvent.
+    unsafe {
+        let handle = OpenEventW(EVENT_MODIFY_STATE, false, &name)?;
+        let result = SetEvent(handle);
+        let closed = CloseHandle(handle);
+        result.and(closed)
+    }
+}
+
 #[tracing::instrument]
 #[allow(clippy::cognitive_complexity)]
 fn main() -> eyre::Result<()> {
@@ -333,6 +349,13 @@ fn main() -> eyre::Result<()> {
     theme_manager::listen_for_notifications();
 
     listen_for_commands(wm.clone());
+    if let Ok(token) = std::env::var("KOMOREBI_STARTUP_TOKEN")
+        && token.len() == 32
+        && token.bytes().all(|b| b.is_ascii_hexdigit())
+        && let Err(error) = signal_launcher(&token)
+    {
+        tracing::warn!("could not notify the startup host: {error}");
+    }
 
     if let Some(port) = opts.tcp_port {
         listen_for_commands_tcp(wm.clone(), port);
