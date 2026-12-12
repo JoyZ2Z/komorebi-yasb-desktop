@@ -141,9 +141,16 @@ impl WindowManager {
     /// What the fingers of a gesture do
     pub fn pan_gesture(&mut self, gesture: PanGesture) -> eyre::Result<()> {
         use crate::workspace_pan::GestureAxis::*;
+        if matches!(gesture, PanGesture::End | PanGesture::Cancel) {
+            self.pan_active = false;
+        }
         match gesture {
             PanGesture::Begin => {
+                if self.pan_active {
+                    self.pan_gesture(PanGesture::Cancel)?;
+                }
                 self.interrupt_workspace_pan_for_gesture()?;
+                self.pan_active = true;
                 self.gesture_axis = Undecided(None);
                 Ok(())
             }
@@ -298,6 +305,14 @@ impl WindowManager {
     }
 
     fn pan_end(&mut self) -> eyre::Result<()> {
+        let result = self.pan_end_inner();
+        if result.is_err() {
+            live_resize::cancel_pan_positions();
+        }
+        result
+    }
+
+    fn pan_end_inner(&mut self) -> eyre::Result<()> {
         let Some(pan) = PAN.lock().take() else {
             return Ok(());
         };
@@ -360,6 +375,14 @@ impl WindowManager {
     }
 
     fn pan_cancel(&mut self) -> eyre::Result<()> {
+        let result = self.pan_cancel_inner();
+        if result.is_err() {
+            live_resize::cancel_pan_positions();
+        }
+        result
+    }
+
+    fn pan_cancel_inner(&mut self) -> eyre::Result<()> {
         let Some(pan) = PAN.lock().take() else {
             return Ok(());
         };

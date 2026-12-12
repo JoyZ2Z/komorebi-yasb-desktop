@@ -57,6 +57,8 @@ use std::sync::atomic::Ordering;
 pub struct State {
     pub monitors: Ring<Monitor>,
     pub monitor_usr_idx_map: HashMap<usize, usize>,
+    #[serde(default)]
+    pub pan_active: bool,
     pub is_paused: bool,
     pub resize_delta: i32,
     pub new_window_behaviour: WindowContainerBehaviour,
@@ -309,6 +311,7 @@ impl From<&WindowManager> for State {
         Self {
             monitors: stripped_monitors,
             monitor_usr_idx_map: wm.monitor_usr_idx_map.clone(),
+            pan_active: wm.pan_active,
             is_paused: wm.is_paused,
             work_area_offset: wm.work_area_offset,
             resize_delta: wm.resize_delta,

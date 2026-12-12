@@ -24,7 +24,10 @@ pub(crate) fn queue(config: &Path, window: Window, tiled: bool) {
         return;
     };
     if exe.eq_ignore_ascii_case("ApplicationFrameHost.exe") {
-        if !window.title().is_ok_and(|title| title.contains("Drawboard PDF")) {
+        if !window
+            .title()
+            .is_ok_and(|title| title.contains("Drawboard PDF"))
+        {
             return;
         }
         exe = String::from("Db.App.exe");
@@ -38,7 +41,10 @@ pub(crate) fn queue(config: &Path, window: Window, tiled: bool) {
         std::thread::spawn(move || save_batches(rx));
         tx
     });
-    if worker.send(Request::Save(config.to_owned(), exe, tiled)).is_err() {
+    if worker
+        .send(Request::Save(config.to_owned(), exe, tiled))
+        .is_err()
+    {
         tracing::warn!("could not queue the window mode");
     }
 }
@@ -102,7 +108,10 @@ fn save(config: &Path, decisions: &Decisions) -> color_eyre::Result<()> {
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()?;
-    let written = child.stdin.take().map(|mut input| input.write_all(&payload));
+    let written = child
+        .stdin
+        .take()
+        .map(|mut input| input.write_all(&payload));
     let output = child.wait_with_output()?;
     if let Some(written) = written {
         written?;
@@ -116,4 +125,3 @@ fn save(config: &Path, decisions: &Decisions) -> color_eyre::Result<()> {
     }
     Ok(())
 }
-

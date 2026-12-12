@@ -8,6 +8,7 @@ use crate::WINDOW_HANDLING_BEHAVIOUR;
 use crate::animation::ANIMATION_ENABLED_GLOBAL;
 use crate::animation::ANIMATION_ENABLED_PER_ANIMATION;
 use crate::animation::ANIMATION_MANAGER;
+use crate::animation::native_dispatcher::NativeDispatcher;
 use crate::animation::prefix::AnimationPrefix;
 use crate::container::Container;
 use crate::core::DefaultLayout;
@@ -39,6 +40,7 @@ pub(crate) struct ScrollingWidthTarget {
     hwnd: isize,
     rect: Rect,
     width: i32,
+    previous_widths: Vec<i32>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -107,6 +109,7 @@ pub(crate) fn scrolling_options(layout_options: Option<LayoutOptions>) -> Option
 
 /// How much wider than its column a window can be before it is taken to refuse to be narrower.
 const WIDTH_TOLERANCE: i32 = 16;
+const PREVIOUS_WIDTH_TOLERANCE: u32 = 2;
 
 /// A fullscreen surface has chosen the monitor's bounds itself. Its width is
 /// not a response to the tile's latest placement, even after animations settle.
@@ -262,7 +265,11 @@ pub(crate) fn animations_enabled() -> bool {
 impl Workspace {
     /// Pair each requested width with the window that actually received it.
     pub(crate) fn record_scrolling_width_targets(&mut self, hidden: &[bool], parked: &[bool]) {
-        self.scrolling_width_targets.clear();
+        let mut prior: HashMap<_, _> = self
+            .scrolling_width_targets
+            .drain(..)
+            .map(|target| (target.hwnd, target))
+            .collect();
         let Some(space) = self.scrolling.as_ref() else {
             return;
         };
@@ -282,11 +289,24 @@ impl Workspace {
             if let Some(window) = container.focused_window()
                 && let Some(width) = space.column_width(&container.id)
             {
+                let width = width.round() as i32;
+                // Several placements can be queued before the window reports new
+                // bounds. None of their widths can establish a new minimum.
+                let mut previous_widths = Vec::new();
+                if let Some(old) = prior.remove(&window.hwnd)
+                    && old.container_id == container.id
+                {
+                    previous_widths = old.previous_widths;
+                    if old.rect.right != rect.right && !previous_widths.contains(&old.rect.right) {
+                        previous_widths.push(old.rect.right);
+                    }
+                }
                 self.scrolling_width_targets.push(ScrollingWidthTarget {
                     container_id: container.id.clone(),
                     hwnd: window.hwnd,
                     rect: *rect,
-                    width: width.round() as i32,
+                    width,
+                    previous_widths,
                 });
             }
         }
@@ -368,7 +388,7 @@ impl Workspace {
 
         let mut adopted = false;
 
-        for target in &self.scrolling_width_targets {
+        for target in &mut self.scrolling_width_targets {
             // Stack/unstack may replace the front window or make it a new
             // container, and consume/expel can give an existing tile a new width.
             let same_target = self.containers.elements().iter().any(|container| {
@@ -378,6 +398,10 @@ impl Workspace {
                         .is_some_and(|window| window.hwnd == target.hwnd)
             });
             if !same_target
+                || NativeDispatcher::position_pending(target.hwnd)
+                || crate::live_resize::is_dragging(target.hwnd)
+                || crate::live_resize::tracked_by_pan(target.hwnd)
+                || crate::animation::native_frame::settling_to(target.hwnd, &target.rect)
                 || crate::HIDDEN_HWNDS.lock().contains(&target.hwnd)
                 || space
                     .column_width(&target.container_id)
@@ -385,16 +409,29 @@ impl Workspace {
             {
                 continue;
             }
-            let Some(excess) = measure(target.hwnd)
-                .filter(|actual| {
-                    // A resize response should still be at the requested origin.
-                    actual.left.abs_diff(target.rect.left) <= WIDTH_TOLERANCE as u32
-                        && actual.top.abs_diff(target.rect.top) <= WIDTH_TOLERANCE as u32
-                })
-                .and_then(|actual| measurable_width_excess(&actual, &target.rect, monitors))
-            else {
+            let Some(actual) = measure(target.hwnd).filter(|actual| {
+                // A resize response should still be at the requested origin.
+                actual.left.abs_diff(target.rect.left) <= WIDTH_TOLERANCE as u32
+                    && actual.top.abs_diff(target.rect.top) <= WIDTH_TOLERANCE as u32
+            }) else {
                 continue;
             };
+            // DWM can still report the previous allocation after the native resize returns.
+            if actual.right - target.rect.right <= WIDTH_TOLERANCE {
+                target.previous_widths.clear();
+                continue;
+            }
+            if target
+                .previous_widths
+                .iter()
+                .any(|width| actual.right.abs_diff(*width) <= PREVIOUS_WIDTH_TOLERANCE)
+            {
+                continue;
+            }
+            let Some(excess) = measurable_width_excess(&actual, &target.rect, monitors) else {
+                continue;
+            };
+            target.previous_widths.clear();
 
             let needed = (target.width + excess)
                 .min(viewport_width)
@@ -659,6 +696,11 @@ impl Workspace {
         container_padding: i32,
     ) -> Vec<ScrollingPlacement> {
         self.sync_scrolling(scrolling::viewport_of(work_area));
+        if let Some(space) = self.scrolling.as_mut() {
+            space.set_focus_inset(
+                container_padding + self.globals.border_offset + self.globals.border_width,
+            );
+        }
         self.sync_scrolling_width_limits();
 
         let Some(space) = &self.scrolling else {
@@ -1217,6 +1259,44 @@ mod tests {
         workspace
     }
 
+    #[test]
+    fn focus_ignores_only_clipped_padding_and_reveals_real_clipping() {
+        let area = Rect {
+            left: 4,
+            top: 72,
+            right: 3112,
+            bottom: 2004,
+        };
+        for extra in [7, 8, 300] {
+            let mut ws = workspace(2, 3);
+            ws.globals.border_offset = -1;
+            ws.globals.border_width = 4;
+            ws.container_padding = Some(4);
+            ws.focus_container(0);
+            ws.layout_scrolling(&area, 4);
+            let first = ws.containers()[0].id.clone();
+            ws.scrolling
+                .as_mut()
+                .unwrap()
+                .set_width(&first, ColumnWidth::Fixed(1556 + extra));
+            let before = ws.layout_scrolling(&area, 4);
+            assert_eq!(before[0].rect.left, 8);
+            for _ in 0..4 {
+                ws.focus_container(1);
+                let right = ws.layout_scrolling(&area, 4);
+                let shift = if extra <= 7 { 0 } else { extra };
+                assert_eq!(right[0].rect.left, before[0].rect.left - shift);
+                assert_eq!(right[1].rect.left, before[1].rect.left - shift);
+                ws.focus_container(0);
+                let left = ws.layout_scrolling(&area, 4);
+                assert_eq!(left[0].rect, before[0].rect);
+            }
+            ws.focus_container(2);
+            let third = ws.layout_scrolling(&area, 4);
+            assert_eq!(third[2].visibility, Visibility::Visible);
+        }
+    }
+
     fn hwnds(workspace: &Workspace) -> Vec<isize> {
         workspace
             .containers()
@@ -1425,6 +1505,129 @@ mod tests {
         };
         assert!(
             measurable_width_excess(&near_full_tiled_window, &previous_tile, &[monitor]).is_some()
+        );
+    }
+
+    #[test]
+    fn a_lone_tiles_old_width_does_not_become_a_minimum_after_opening_a_second() {
+        let mut workspace = workspace_from(1, 5301, 1);
+        workspace.latest_layout = workspace
+            .layout_scrolling(&AREA, 0)
+            .into_iter()
+            .map(|p| p.rect)
+            .collect();
+        let full_width = workspace.latest_layout[0];
+        workspace.record_scrolling_width_targets(&[], &[]);
+        assert_eq!(full_width.right, AREA.right);
+
+        let mut second = Container::default();
+        second.add_window(Window::from(5302));
+        workspace.insert_container_at_idx(1, second);
+        workspace.set_scrolling_columns(2);
+        for _ in 0..2 {
+            workspace.latest_layout = workspace
+                .layout_scrolling(&AREA, 0)
+                .into_iter()
+                .map(|p| p.rect)
+                .collect();
+            let tile = workspace.latest_layout[0];
+            workspace.record_scrolling_width_targets(&[], &[]);
+            assert_eq!(tile.right, AREA.right / 2);
+
+            // The move has been requested, but the old work-area width is still reported.
+            let stale = Rect {
+                right: full_width.right,
+                ..tile
+            };
+            assert!(
+                !workspace.adopt_settled_scrolling_widths(0, AREA.right, &[], |hwnd| {
+                    (hwnd == 5301).then_some(stale)
+                })
+            );
+        }
+
+        // An actual resize response can still establish a smaller, genuine minimum.
+        let minimum = Rect {
+            right: 675,
+            ..workspace.latest_layout[0]
+        };
+        assert!(
+            workspace.adopt_settled_scrolling_widths(0, AREA.right, &[], |hwnd| {
+                (hwnd == 5301).then_some(minimum)
+            })
+        );
+        workspace.focus_container(0);
+        workspace.resize_scrolling_column(OperationDirection::Right, Sizing::Decrease, 100);
+        assert_eq!(workspace.layout_scrolling(&AREA, 0)[0].rect.right, 675);
+    }
+
+    #[test]
+    fn successive_smaller_layouts_cannot_learn_an_older_non_full_width() {
+        let mut workspace = workspace_from(2, 5321, 2);
+        workspace.focus_container(0);
+        for right in [1600, 1400, 1200] {
+            let area = Rect { right, ..AREA };
+            workspace.latest_layout = workspace
+                .layout_scrolling(&area, 0)
+                .into_iter()
+                .map(|p| p.rect)
+                .collect();
+            assert_eq!(workspace.latest_layout[0].right, right / 2);
+            workspace.record_scrolling_width_targets(&[], &[]);
+        }
+
+        let tile = workspace.latest_layout[0];
+        for right in [800, 700] {
+            assert!(
+                !workspace.adopt_settled_scrolling_widths(0, AREA.right, &[], |hwnd| {
+                    (hwnd == 5321).then_some(Rect { right, ..tile })
+                })
+            );
+        }
+        assert!(
+            workspace.adopt_settled_scrolling_widths(0, AREA.right, &[], |hwnd| {
+                (hwnd == 5321).then_some(Rect { right: 740, ..tile })
+            })
+        );
+        assert_eq!(workspace.layout_scrolling(&AREA, 0)[0].rect.right, 740);
+    }
+
+    #[test]
+    fn width_sampling_waits_for_all_queued_placements_of_the_window() {
+        let mut workspace = workspace_from(2, 5311, 2);
+        workspace.latest_layout = workspace
+            .layout_scrolling(&AREA, 0)
+            .into_iter()
+            .map(|p| p.rect)
+            .collect();
+        workspace.record_scrolling_width_targets(&[], &[]);
+        let tile = workspace.latest_layout[0];
+        let at_minimum = Rect { right: 675, ..tile };
+        let pending = || {
+            NativeDispatcher::new(
+                5311,
+                at_minimum,
+                tile,
+                false,
+                crate::core::AnimationStyle::EaseOutSine,
+            )
+        };
+        let first = pending();
+        let second = pending();
+        drop(first);
+
+        assert!(
+            !workspace.adopt_settled_scrolling_widths(0, AREA.right, &[], |hwnd| {
+                assert_ne!(hwnd, 5311);
+                None
+            })
+        );
+
+        drop(second);
+        assert!(
+            workspace.adopt_settled_scrolling_widths(0, AREA.right, &[], |hwnd| {
+                (hwnd == 5311).then_some(at_minimum)
+            })
         );
     }
 

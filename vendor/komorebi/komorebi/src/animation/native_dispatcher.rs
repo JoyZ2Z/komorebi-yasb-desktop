@@ -6,7 +6,19 @@ use crate::core::{AnimationStyle, Rect};
 use crate::window::Window;
 use crate::{WindowsApi, border_manager, focus_manager, stackbar_manager, transparency_manager};
 use color_eyre::eyre;
+use parking_lot::Mutex;
+use std::collections::HashMap;
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+
+// The animation manager registers after scheduling and releases before the final placement.
+#[derive(Default)]
+struct Pending {
+    count: usize,
+    current: u64,
+}
+static PENDING_POSITIONS: LazyLock<Mutex<HashMap<isize, Pending>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -23,6 +35,7 @@ pub(crate) struct NativeDispatcher {
     top: bool,
     style: AnimationStyle,
     slide_ticket: Option<u64>,
+    revision: u64,
     entering_ready: AtomicBool,
 }
 
@@ -77,6 +90,13 @@ impl NativeDispatcher {
         style: AnimationStyle,
         slide_ticket: Option<u64>,
     ) -> Self {
+        let revision = {
+            let mut all = PENDING_POSITIONS.lock();
+            let pending = all.entry(hwnd).or_default();
+            pending.count += 1;
+            pending.current = pending.current.wrapping_add(1);
+            pending.current
+        };
         Self {
             mode,
             hwnd,
@@ -85,13 +105,23 @@ impl NativeDispatcher {
             top,
             style,
             slide_ticket,
+            revision,
             entering_ready: AtomicBool::new(false),
         }
     }
 
+    pub(crate) fn position_pending(hwnd: isize) -> bool {
+        PENDING_POSITIONS.lock().contains_key(&hwnd)
+    }
+
     fn is_current(&self) -> bool {
-        self.slide_ticket
-            .is_none_or(|ticket| transition::owns_slide(self.hwnd, ticket))
+        match self.slide_ticket {
+            Some(ticket) => transition::owns_slide(self.hwnd, ticket),
+            None => PENDING_POSITIONS
+                .lock()
+                .get(&self.hwnd)
+                .is_some_and(|pending| pending.current == self.revision),
+        }
     }
 
     fn finish_slide(&self) -> bool {
@@ -121,7 +151,14 @@ impl NativeDispatcher {
         }
     }
 
+    pub(crate) fn supersede_move(hwnd: isize) {
+        if let Some(pending) = PENDING_POSITIONS.lock().get_mut(&hwnd) {
+            pending.current = pending.current.wrapping_add(1);
+        }
+    }
+
     pub(crate) fn cancel_movement(hwnd: isize) {
+        Self::supersede_move(hwnd);
         let key = new_animation_key(Self::PREFIX, hwnd.to_string());
         if ANIMATION_MANAGER.lock().in_progress(&key) {
             crate::animation::engine::AnimationEngine::cancel(&key);
@@ -136,6 +173,18 @@ impl NativeDispatcher {
             stackbar_manager::STACKBAR_TEMPORARILY_DISABLED.store(false, Ordering::SeqCst);
             stackbar_manager::send_notification();
             transparency_manager::send_notification();
+        }
+    }
+}
+
+impl Drop for NativeDispatcher {
+    fn drop(&mut self) {
+        let mut pending = PENDING_POSITIONS.lock();
+        if let Some(count) = pending.get_mut(&self.hwnd) {
+            count.count -= 1;
+            if count.count == 0 {
+                pending.remove(&self.hwnd);
+            }
         }
     }
 }
@@ -202,7 +251,9 @@ impl RenderDispatcher for NativeDispatcher {
             && self.is_current()
             && !crate::live_resize::tracked_by_pan(self.hwnd);
         let result = match self.mode {
-            Mode::Move if crate::live_resize::tracked_by_pan(self.hwnd) => Ok(()),
+            Mode::Move if !self.is_current() || crate::live_resize::tracked_by_pan(self.hwnd) => {
+                Ok(())
+            }
             Mode::Move => WindowsApi::position_window(self.hwnd, &self.target, self.top, false),
             Mode::SlideOut => {
                 self.hide_exit();
@@ -235,4 +286,28 @@ impl RenderDispatcher for NativeDispatcher {
         }
         self.notify_managers();
     }
+}
+
+#[test]
+fn superseded_moves_never_regain_ownership() {
+    let hwnd = -15973;
+    let make = || {
+        NativeDispatcher::new(
+            hwnd,
+            Rect::default(),
+            Rect::default(),
+            false,
+            AnimationStyle::Linear,
+        )
+    };
+    let first = make();
+    let second = make();
+    assert!(!first.is_current() && second.is_current());
+    drop(second);
+    assert!(!first.is_current());
+    let last = make();
+    NativeDispatcher::supersede_move(hwnd);
+    assert!(!last.is_current());
+    drop((first, last));
+    assert!(!NativeDispatcher::position_pending(hwnd));
 }

@@ -8,7 +8,6 @@ use crate::DEFAULT_RESIZE_DELTA;
 use crate::DEFAULT_WORKSPACE_PADDING;
 use crate::DISPLAY_INDEX_PREFERENCES;
 use crate::FLOATING_APPLICATIONS;
-use crate::SESSION_FLOATING_APPLICATIONS;
 use crate::FLOATING_WINDOW_TOGGLE_ASPECT_RATIO;
 use crate::FloatingLayerBehaviour;
 use crate::HIDING_BEHAVIOUR;
@@ -24,6 +23,7 @@ use crate::Placement;
 use crate::PredefinedAspectRatio;
 use crate::REGEX_IDENTIFIERS;
 use crate::ResolvedPathBuf;
+use crate::SESSION_FLOATING_APPLICATIONS;
 use crate::SLOW_APPLICATION_COMPENSATION_TIME;
 use crate::SLOW_APPLICATION_IDENTIFIERS;
 use crate::TRANSPARENCY_BLACKLIST;
@@ -36,13 +36,13 @@ use crate::animation::ANIMATION_DURATION_GLOBAL;
 use crate::animation::ANIMATION_DURATION_PER_ANIMATION;
 use crate::animation::ANIMATION_ENABLED_GLOBAL;
 use crate::animation::ANIMATION_ENABLED_PER_ANIMATION;
-use crate::animation::FORCE_WORKSPACE_ANIMATION_ON_CONFIG_LOAD;
-use crate::animation::prefix::AnimationPrefix;
 use crate::animation::ANIMATION_FPS;
 use crate::animation::ANIMATION_STYLE_GLOBAL;
 use crate::animation::ANIMATION_STYLE_PER_ANIMATION;
 use crate::animation::DEFAULT_ANIMATION_FPS;
+use crate::animation::FORCE_WORKSPACE_ANIMATION_ON_CONFIG_LOAD;
 use crate::animation::PerAnimationPrefixConfig;
+use crate::animation::prefix::AnimationPrefix;
 use crate::asc::ApplicationSpecificConfiguration;
 use crate::asc::AscApplicationRulesOrSchema;
 use crate::border_manager;
@@ -1385,6 +1385,7 @@ impl StaticConfig {
             known_hwnds: HashMap::new(),
             static_config_path: Some(path.clone()),
             pan_stream_connection: 0,
+            pan_active: false,
             gesture_axis: Default::default(),
             workspace_pan: None,
             workspace_pan_token: 0,

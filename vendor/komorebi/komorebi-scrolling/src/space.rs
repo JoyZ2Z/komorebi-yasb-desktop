@@ -198,6 +198,8 @@ pub struct Snap<K> {
 pub struct ScrollingSpace<K> {
     options: Options,
     viewport: Viewport,
+    // Horizontal inset applied by the host after column placement.
+    focus_inset: i32,
     columns: Vec<Column<K>>,
     /// The index of the active column. Meaningless when there are no columns.
     active: usize,
@@ -225,6 +227,7 @@ impl<K: Clone + Eq> ScrollingSpace<K> {
                 ..options
             },
             viewport,
+            focus_inset: 0,
             columns: Vec::new(),
             active: 0,
             active_x: 0.0,
@@ -233,6 +236,11 @@ impl<K: Clone + Eq> ScrollingSpace<K> {
             heights: Vec::new(),
             arrivals: Vec::new(),
         }
+    }
+
+    /// Exclude the host's unpainted margins when revealing a newly focused tile.
+    pub fn set_focus_inset(&mut self, pixels: i32) {
+        self.focus_inset = pixels.max(0);
     }
 
     /// The number of columns.
@@ -1693,6 +1701,21 @@ impl<K: Clone + Eq> ScrollingSpace<K> {
         self.return_to = None;
         self.restore_x = None;
 
+        // Focusing a visible window must not pan the entire strip to expose
+        // only its padding. Keep explicit centering, resize and pan snaps intact.
+        let inset = f64::from(self.focus_inset);
+        let width = geometry.widths[index];
+        let view = f64::from(self.viewport.width);
+        if inset > 0.0
+            && self.options.center_focused_column == CenterFocusedColumn::Never
+            && !self.columns[index].fullscreen
+            && width <= view
+            && width > 2.0 * inset
+            && self.active_x.round() >= -inset
+            && (self.active_x + width).round() <= view + inset
+        {
+            return;
+        }
         self.reveal(Some(previous));
     }
 

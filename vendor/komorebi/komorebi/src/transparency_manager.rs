@@ -413,7 +413,9 @@ mod tests {
         workspace
             .floating_windows_mut()
             .push_back(Window::from(-15));
-        workspace.focus_container_by_window(-13).unwrap();
+        workspace
+            .focus_container_by_window(-13)
+            .expect("fixture contains -13");
 
         let incoming = [-11, -12, -13, -15];
         assert_eq!(

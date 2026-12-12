@@ -304,11 +304,30 @@ impl WindowManager {
         let mut prepared = Vec::new();
         let entry_offset = -clip.bottom * sign;
         for (hwnd, rect) in incoming {
-            // Stage the real surface off-screen while it is still cloaked.
-            if WindowsApi::complete_workspace_slide(hwnd, &shifted(rect, entry_offset)).is_ok() {
+            crate::animation::native_dispatcher::NativeDispatcher::cancel_movement(hwnd);
+            if WindowsApi::post_workspace_slide(hwnd, &shifted(rect, entry_offset)).is_ok() {
                 prepared.push((hwnd, rect));
             }
         }
+        // One shared, bounded staging budget. Never reveal a window at its old
+        // coordinates. Slow clients stay cloaked until normal workspace restore.
+        let staged = |&(hwnd, rect): &(isize, Rect)| {
+            let target = shifted(rect, entry_offset);
+            WindowsApi::window_rect(hwnd).is_ok_and(|actual| {
+                actual.left.abs_diff(target.left) <= 1 && actual.top.abs_diff(target.top) <= 1
+            })
+        };
+        let deadline = std::time::Instant::now() + Duration::from_millis(12);
+        while !prepared.iter().all(staged) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        prepared.retain(|pair| {
+            if staged(pair) {
+                return true;
+            }
+            let _ = WindowsApi::post_workspace_slide(pair.0, &pair.1);
+            false
+        });
 
         // Set the preview alpha while the destination surfaces are still cloaked.
         let preview_transparency = transparency_manager::prepare_workspace_preview(
@@ -331,11 +350,8 @@ impl WindowManager {
             };
             crate::animation::native_dispatcher::NativeDispatcher::cancel_movement(hwnd);
             crate::border_manager::set_held(hwnd, true);
-            if WindowsApi::complete_workspace_slide(
-                hwnd,
-                &outside_preview_edge(rect, clip, on_left),
-            )
-            .is_ok()
+            if WindowsApi::post_workspace_slide(hwnd, &outside_preview_edge(rect, clip, on_left))
+                .is_ok()
             {
                 parked_outgoing.push((hwnd, rect));
             } else {
@@ -513,7 +529,7 @@ impl WindowManager {
         }
         for &(hwnd, rect) in hidden.iter().chain(visible) {
             if WindowsApi::is_window(hwnd) && !WindowsApi::is_iconic(hwnd) {
-                let _ = WindowsApi::complete_workspace_slide(hwnd, &rect);
+                let _ = WindowsApi::post_workspace_slide(hwnd, &rect);
             }
             crate::border_manager::set_held(hwnd, false);
         }
@@ -522,7 +538,7 @@ impl WindowManager {
                 if commit {
                     Window::from(hwnd).hide();
                 }
-                let _ = WindowsApi::complete_workspace_slide(hwnd, &rect);
+                let _ = WindowsApi::post_workspace_slide(hwnd, &rect);
             }
             crate::border_manager::set_held(hwnd, false);
         }
@@ -545,7 +561,7 @@ impl WindowManager {
             let published = crate::notify_subscribers(
                 Notification {
                     event: NotificationEvent::Socket(SocketMessage::CycleFocusWorkspace(direction)),
-                    state: State::from(self.as_ref()),
+                    state: State::from(&*self),
                 },
                 true,
             );
@@ -792,8 +808,10 @@ mod tests {
             right: 1200,
             bottom: 800,
         };
-        let mut workspace = Workspace::default();
-        workspace.layout = Layout::Default(DefaultLayout::Scrolling);
+        let mut workspace = Workspace {
+            layout: Layout::Default(DefaultLayout::Scrolling),
+            ..Workspace::default()
+        };
         workspace.set_scrolling_columns(2);
         for hwnd in -30..=-25 {
             let mut container = Container::default();

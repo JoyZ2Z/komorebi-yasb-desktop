@@ -471,6 +471,7 @@ impl Window {
 
         let window_rect = WindowsApi::window_rect(self.hwnd)?;
 
+        NativeDispatcher::supersede_move(self.hwnd);
         if window_rect.eq(layout) {
             if live_resize::is_stepping() {
                 tracing::debug!(

@@ -118,6 +118,7 @@ class KomorebiEventListener(QThread):
         while self._app_running:
             should_reconnect = True
             pan_in_progress = False
+            self._first_snapshot = True
             try:
                 self._create_pipe()
                 self._wait_until_komorebi_online()
@@ -151,6 +152,10 @@ class KomorebiEventListener(QThread):
                                 pan_in_progress = False
 
                         if event and isinstance(state, dict) and state:
+                            self._first_snapshot = False
+                            # The patched WM publishes the authoritative value on every snapshot.
+                            # Keep the Begin/End path for older daemons.
+                            pan_in_progress = bool(state.get("pan_active", pan_in_progress))
                             state["_yasb_pan_in_progress"] = pan_in_progress
                             self.state_changed.emit(state)
                     except KeyError, ValueError:
@@ -175,11 +180,22 @@ class KomorebiEventListener(QThread):
             if self._wake:
                 SetEvent(self._wake)
 
-    def _wait(self, pipe: int, overlapped: OVERLAPPED) -> bool:
+    def _wait(self, pipe: int, overlapped: OVERLAPPED, *, first: bool = False) -> bool:
         """Sleeps until the pipe operation completes, True, or stop() is called, False. A stopped operation is
         cancelled and has finished before this returns, as its OVERLAPPED and buffer must outlive it."""
         handles = (HANDLE * 2)(self._io_event, self._wake)
-        result = WaitForMultipleObjects(2, handles, False, INFINITE)
+        result = WaitForMultipleObjects(2, handles, False, 800 if first else INFINITE)
+        if first and result == 258:  # WAIT_TIMEOUT, older daemons without a subscription snapshot
+            self._first_snapshot = False
+            # Leave the read outstanding. Do not loop on the CLI while the pipe backs up.
+            try:
+                state = self._komorebic.query_state()
+                if state and self._app_running and WaitForMultipleObjects(2, handles, False, 0) == 258:
+                    state["_yasb_pan_in_progress"] = bool(state.get("pan_active", False))
+                    self.state_changed.emit(state)
+            except Exception:
+                logging.exception("Initial state unavailable, waiting for the subscribed event")
+            result = WaitForMultipleObjects(2, handles, False, INFINITE)
         if result == WAIT_OBJECT_0:
             return True
         error = GetLastError() if result == WAIT_FAILED else 0
@@ -216,7 +232,7 @@ class KomorebiEventListener(QThread):
             if not ReadFileOverlapped(pipe, buffer, byref(overlapped)):
                 error = GetLastError()
                 if error == ERROR_IO_PENDING:
-                    if not self._wait(pipe, overlapped):
+                    if not self._wait(pipe, overlapped, first=self._first_snapshot and not chunks):
                         return None
                 elif error != ERROR_MORE_DATA:
                     raise WinError(error)
@@ -256,16 +272,3 @@ class KomorebiEventListener(QThread):
             return
 
         logging.info("Komorebi connected to named pipe: %s", self.pipe_name)
-        state = self._komorebic.query_state()
-
-        while self._app_running and state is None:
-            logging.error(
-                "Failed to retrieve komorebi state before starting event listener: None returned. "
-                "Retrying in 2 second... Is komorebi online and its binaries added to $PATH?"
-            )
-            if self._stop_event.wait(2):
-                return
-            state = self._komorebic.query_state()
-
-        if self._app_running:
-            self.state_changed.emit(state)

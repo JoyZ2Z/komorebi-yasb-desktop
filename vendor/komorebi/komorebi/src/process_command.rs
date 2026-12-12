@@ -215,8 +215,10 @@ impl WindowManager {
         }
 
         // A delayed request from the bar must never interrupt a gesture or switcher.
-        if matches!(message, SocketMessage::MinimizeCoveredFloats(..) | SocketMessage::RecoverTiledFocus(_))
-            && (self.is_paused || self.workspace_pan.is_some() || self.switcher_active)
+        if matches!(
+            message,
+            SocketMessage::MinimizeCoveredFloats(..) | SocketMessage::RecoverTiledFocus(_)
+        ) && (self.is_paused || self.workspace_pan.is_some() || self.switcher_active)
         {
             return Ok(());
         }
@@ -1285,7 +1287,9 @@ impl WindowManager {
                 }
             }
             SocketMessage::MinimizeCoveredFloats(hwnd, monitor, workspace) => {
-                if self.focused_monitor_idx() == monitor && self.focused_workspace_idx()? == workspace {
+                if self.focused_monitor_idx() == monitor
+                    && self.focused_workspace_idx()? == workspace
+                {
                     crate::floating_occlusion::minimize_covered(self.focused_workspace()?, hwnd);
                 }
             }
@@ -2443,6 +2447,17 @@ fn merge_buffered_pan_move(
     }
 }
 
+fn owns_pan(active: bool, owner: u64, connection: u64) -> bool {
+    active && owner == connection
+}
+
+#[test]
+fn only_an_unfinished_current_connection_may_cancel_on_eof() {
+    assert!(owns_pan(true, 8, 8));
+    assert!(!owns_pan(false, 8, 8));
+    assert!(!owns_pan(true, 9, 8));
+}
+
 pub fn read_commands_uds(
     wm: &Arc<Mutex<WindowManager>>,
     stream: UnixStream,
@@ -2452,13 +2467,20 @@ pub fn read_commands_uds(
     let result = read_commands_uds_stream(wm, stream, connection, &mut owns_gesture);
     if owns_gesture {
         let mut manager = wm.lock();
-        if manager.pan_stream_connection == connection
-            && matches!(
-                manager.gesture_axis,
-                crate::workspace_pan::GestureAxis::Vertical
-            )
-        {
-            manager.pan_gesture(crate::core::PanGesture::Cancel)?;
+        if owns_pan(owns_gesture, manager.pan_stream_connection, connection) {
+            // A failed read, lost End or paused WM must also unfreeze subscribers.
+            // Normal End/Cancel disarms this path before EOF.
+            let cleanup = manager.pan_gesture(crate::core::PanGesture::Cancel);
+            let published = notify_subscribers(
+                Notification {
+                    event: NotificationEvent::Socket(SocketMessage::PanGesture(
+                        crate::core::PanGesture::Cancel,
+                    )),
+                    state: State::from(&*manager),
+                },
+                true,
+            );
+            cleanup.and(published)?;
         }
     }
     result
@@ -2492,7 +2514,19 @@ fn read_commands_uds_stream(
             let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
         }
 
-        match wm.try_lock_for(Duration::from_secs(1)) {
+        let guard = if *owns_gesture
+            && matches!(
+                message,
+                SocketMessage::PanGesture(
+                    crate::core::PanGesture::End | crate::core::PanGesture::Cancel
+                )
+            ) {
+            // Do not drop a release. EOF cleanup would need this same lock.
+            Some(wm.lock())
+        } else {
+            wm.try_lock_for(Duration::from_secs(1))
+        };
+        match guard {
             None => {
                 tracing::warn!(
                     "could not acquire window manager lock, not processing message: {message}"
@@ -2519,7 +2553,7 @@ fn read_commands_uds_stream(
                         }
                         wm.pan_stream_connection = connection;
                         *owns_gesture = true;
-                    } else if connection != wm.pan_stream_connection {
+                    } else if !owns_pan(*owns_gesture, wm.pan_stream_connection, connection) {
                         continue;
                     }
                     // Keep the physical direction of the first sample even when
@@ -2532,7 +2566,16 @@ fn read_commands_uds_stream(
                     }
                 }
 
-                wm.process_command(message.clone(), &mut stream)?;
+                let terminal = matches!(
+                    message,
+                    SocketMessage::PanGesture(
+                        crate::core::PanGesture::End | crate::core::PanGesture::Cancel
+                    )
+                );
+                wm.process_command(message, &mut stream)?;
+                if terminal && !wm.pan_active {
+                    *owns_gesture = false;
+                }
             }
         }
     }

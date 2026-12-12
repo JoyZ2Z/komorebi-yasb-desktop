@@ -210,7 +210,8 @@ fn find_orphans() -> color_eyre::Result<()> {
             // Update reaper cache
             cache.retain(|h, _| !orphan_hwnds.contains_key(h));
 
-            // Send handles to remove
+            // Never wait for capacity while holding the cache needed by the receiver.
+            drop(cache);
             event_tx().send(ReaperNotification(orphan_hwnds))?;
         }
     }

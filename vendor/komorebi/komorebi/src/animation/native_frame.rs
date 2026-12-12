@@ -173,11 +173,7 @@ fn pan_worker() -> &'static PanWorker {
                         let scrolling_view =
                             state.pending.as_ref().and_then(PanFrame::scrolling_view);
                         let submitted = if let Some(view) = scrolling_view {
-                            WindowsApi::position_scrolling_pan_frame(
-                                &placements,
-                                &view,
-                                settled,
-                            )
+                            WindowsApi::position_scrolling_pan_frame(&placements, &view, settled)
                         } else if settled {
                             WindowsApi::position_animation_endpoint(&placements);
                             true
@@ -236,7 +232,13 @@ pub(crate) fn follow_scrolling_pan(positions: Positions, view: Rect) {
 }
 
 fn submit_follow(positions: Positions, scrolling_view: Option<Rect>) {
-    submit_pan(PanFrame::Follow { positions, scrolling_view }, None);
+    submit_pan(
+        PanFrame::Follow {
+            positions,
+            scrolling_view,
+        },
+        None,
+    );
 }
 
 pub(crate) fn settle_scrolling_pan(positions: Vec<PanLanding>, duration: Duration, view: Rect) {
@@ -257,12 +259,15 @@ fn submit_settle(
     scrolling_view: Option<Rect>,
     completion: Option<Box<dyn FnOnce() + Send>>,
 ) {
-    submit_pan(PanFrame::Settle {
-        positions,
-        started: Instant::now(),
-        duration,
-        scrolling_view,
-    }, completion);
+    submit_pan(
+        PanFrame::Settle {
+            positions,
+            started: Instant::now(),
+            duration,
+            scrolling_view,
+        },
+        completion,
+    );
 }
 
 pub(crate) fn cancel_pan() -> bool {
@@ -298,14 +303,20 @@ mod tests {
             let _ = old_tx.send(());
         });
         assert!(cancel_pan());
-        assert!(matches!(old_rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected)));
+        assert!(matches!(
+            old_rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        ));
 
         let (new_tx, new_rx) = std::sync::mpsc::channel();
         settle_workspace_pan(Vec::new(), Duration::ZERO, move || {
             let _ = new_tx.send(());
         });
         assert_eq!(new_rx.recv_timeout(Duration::from_secs(3)), Ok(()));
-        assert!(matches!(new_rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected)));
+        assert!(matches!(
+            new_rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        ));
     }
 
     #[test]

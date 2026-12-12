@@ -14,7 +14,6 @@ pub mod lockable_sequence;
 pub mod monitor;
 pub mod monitor_reconciliator;
 pub mod pan;
-mod workspace_pan;
 pub mod process_command;
 pub mod process_event;
 pub mod process_movement;
@@ -37,6 +36,7 @@ pub mod windows_callbacks;
 pub mod winevent;
 pub mod winevent_listener;
 pub mod workspace;
+mod workspace_pan;
 
 use lazy_static::lazy_static;
 use monitor_reconciliator::MonitorNotification;

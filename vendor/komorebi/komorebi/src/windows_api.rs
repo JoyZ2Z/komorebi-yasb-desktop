@@ -259,8 +259,7 @@ fn scrolling_visible_width(rect: Rect, view: Rect) -> i32 {
 fn scrolling_is_entering(current: Rect, target: Rect, view: Rect) -> bool {
     // Parked windows leave a few edge pixels on the usable display.
     let edge = (view.right / 64).max(8);
-    scrolling_visible_width(current, view) <= edge
-        && scrolling_visible_width(target, view) > edge
+    scrolling_visible_width(current, view) <= edge && scrolling_visible_width(target, view) > edge
 }
 
 fn scrolling_is_leaving(current: Rect, target: Rect, view: Rect) -> bool {
@@ -656,14 +655,38 @@ impl WindowsApi {
     /// Apply one render frame to real top-level windows without repaint or resize
     /// messages for a pure translation. Win32 can still defer work on another UI thread.
     pub(crate) fn position_animation_frame(layouts: &[(isize, Rect)]) {
-        Self::position_animation_batch(layouts, false, false, false, std::time::Duration::from_millis(33), None);
+        Self::position_animation_batch(
+            layouts,
+            false,
+            false,
+            false,
+            std::time::Duration::from_millis(33),
+            None,
+        );
     }
 
     pub(crate) fn translate_workspace_frame(layouts: &[(isize, Rect)]) {
-        Self::position_animation_batch(layouts, false, true, false, std::time::Duration::from_millis(33), None);
+        Self::position_animation_batch(
+            layouts,
+            false,
+            true,
+            false,
+            std::time::Duration::from_millis(33),
+            None,
+        );
     }
 
     pub(crate) fn complete_workspace_slide(hwnd: isize, target: &Rect) -> eyre::Result<()> {
+        Self::move_slide(hwnd, target, SetWindowPosition::empty())
+    }
+
+    // Interactive previews run under the manager lock. Queue the move instead
+    // of waiting for an arbitrary application to return from WM_WINDOWPOSCHANGED.
+    pub(crate) fn post_workspace_slide(hwnd: isize, target: &Rect) -> eyre::Result<()> {
+        Self::move_slide(hwnd, target, SetWindowPosition::ASYNC_WINDOW_POS)
+    }
+
+    fn move_slide(hwnd: isize, target: &Rect, extra: SetWindowPosition) -> eyre::Result<()> {
         let hwnd = HWND(as_ptr!(hwnd));
         let shadow = Self::shadow_rect(hwnd).unwrap_or_default();
         let rect = Rect {
@@ -671,7 +694,8 @@ impl WindowsApi {
             top: target.top + shadow.top,
             ..*target
         };
-        let flags = SetWindowPosition::NO_ACTIVATE
+        let flags = extra
+            | SetWindowPosition::NO_ACTIVATE
             | SetWindowPosition::NO_SEND_CHANGING
             | SetWindowPosition::NO_SIZE
             | SetWindowPosition::NO_Z_ORDER
@@ -682,7 +706,14 @@ impl WindowsApi {
     pub(crate) fn position_pan_frame(layouts: &[(isize, Rect)]) -> bool {
         // Give a busy target time to acknowledge the in-flight position. It then
         // receives the current point rather than a queue of old touchpad samples.
-        Self::position_animation_batch(layouts, false, true, true, std::time::Duration::from_millis(100), None)
+        Self::position_animation_batch(
+            layouts,
+            false,
+            true,
+            true,
+            std::time::Duration::from_millis(100),
+            None,
+        )
     }
 
     pub(crate) fn position_scrolling_pan_frame(
@@ -691,12 +722,24 @@ impl WindowsApi {
         endpoint: bool,
     ) -> bool {
         Self::position_animation_batch(
-            layouts, endpoint, !endpoint, true, std::time::Duration::from_millis(100), Some(*view),
+            layouts,
+            endpoint,
+            !endpoint,
+            true,
+            std::time::Duration::from_millis(100),
+            Some(*view),
         )
     }
 
     pub(crate) fn position_animation_endpoint(layouts: &[(isize, Rect)]) {
-        Self::position_animation_batch(layouts, true, false, false, std::time::Duration::ZERO, None);
+        Self::position_animation_batch(
+            layouts,
+            true,
+            false,
+            false,
+            std::time::Duration::ZERO,
+            None,
+        );
     }
 
     fn position_animation_batch(
@@ -773,8 +816,12 @@ impl WindowsApi {
             return false;
         }
         let handoff = scrolling_view.is_some_and(|view| {
-            entries.iter().any(|&(_, _, _, current, target)| scrolling_is_entering(current, target, view))
-                && entries.iter().any(|&(_, _, _, current, target)| scrolling_is_leaving(current, target, view))
+            entries
+                .iter()
+                .any(|&(_, _, _, current, target)| scrolling_is_entering(current, target, view))
+                && entries
+                    .iter()
+                    .any(|&(_, _, _, current, target)| scrolling_is_leaving(current, target, view))
         });
         let stage_entering = SCROLLING_HANDOFF_STARTED.with(|started| {
             if !handoff {
@@ -796,9 +843,10 @@ impl WindowsApi {
                 // The entering panes are composed over the existing ones. Leave
                 // the other panes there until the next paced frame sees the
                 // entering HWNDs at their new coordinates.
-                if stage_entering && scrolling_view.is_some_and(|view| {
-                    !scrolling_is_entering(current, target, view)
-                }) {
+                if stage_entering
+                    && scrolling_view
+                        .is_some_and(|view| !scrolling_is_entering(current, target, view))
+                {
                     continue;
                 }
                 if Self::set_window_pos(hwnd, &rect, HWND_TOP, flags.bits()).is_ok() {
@@ -871,10 +919,14 @@ impl WindowsApi {
     }
 
     pub(crate) fn mouse_button_is_down() -> bool {
-        use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON,
+        };
         // SAFETY: A virtual-key lookup is read-only and takes no pointers.
-        unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON.0)) < 0
-            || GetAsyncKeyState(i32::from(VK_RBUTTON.0)) < 0 }
+        unsafe {
+            GetAsyncKeyState(i32::from(VK_LBUTTON.0)) < 0
+                || GetAsyncKeyState(i32::from(VK_RBUTTON.0)) < 0
+        }
     }
 
     fn post_message(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> eyre::Result<()> {
@@ -915,7 +967,9 @@ impl WindowsApi {
             cbSize: size_of::<LASTINPUTINFO>() as u32,
             ..Default::default()
         };
-        unsafe { GetLastInputInfo(&mut input) }.as_bool().then_some(input.dwTime)
+        unsafe { GetLastInputInfo(&mut input) }
+            .as_bool()
+            .then_some(input.dwTime)
     }
 
     pub(crate) fn try_workspace_foreground(hwnd: isize) -> bool {
@@ -937,7 +991,12 @@ impl WindowsApi {
             | SetWindowPosition::ASYNC_WINDOW_POS
             | SetWindowPosition::FRAME_CHANGED
             | SetWindowPosition::NO_COPY_BITS;
-        let _ = Self::set_window_pos(HWND(as_ptr!(hwnd)), &Rect::default(), HWND_TOP, flags.bits());
+        let _ = Self::set_window_pos(
+            HWND(as_ptr!(hwnd)),
+            &Rect::default(),
+            HWND_TOP,
+            flags.bits(),
+        );
     }
 
     pub fn raise_and_focus_window(hwnd: isize) -> eyre::Result<()> {
@@ -1834,9 +1893,21 @@ mod scrolling_handoff_tests {
         use windows::Win32::UI::HiDpi::SetThreadDpiAwarenessContext;
         // SAFETY: This is the test's own thread and the fixture uses the same
         // per-monitor physical coordinate space as the daemon.
-        assert!(!unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) }.0.is_null());
-        let rect = |left| Rect { left, top: -1000, right: 480, bottom: 300 };
-        let view = Rect { right: 1000, ..rect(0) };
+        assert!(
+            !unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) }
+                .0
+                .is_null()
+        );
+        let rect = |left| Rect {
+            left,
+            top: -1000,
+            right: 480,
+            bottom: 300,
+        };
+        let view = Rect {
+            right: 1000,
+            ..rect(0)
+        };
         for (park, exit) in [(995, -475), (-475, 995)] {
             let old = [HiddenPane::new(rect(10)), HiddenPane::new(rect(510))];
             let new = [HiddenPane::new(rect(park)), HiddenPane::new(rect(park))];
@@ -1846,10 +1917,14 @@ mod scrolling_handoff_tests {
                 (new[0].id(), rect(10)),
                 (new[1].id(), rect(510)),
             ];
-            assert!(!WindowsApi::position_scrolling_pan_frame(&target, &view, true));
+            assert!(!WindowsApi::position_scrolling_pan_frame(
+                &target, &view, true
+            ));
             assert_eq!([old[0].x(), old[1].x()], [10, 510]);
             assert_eq!([new[0].x(), new[1].x()], [10, 510]);
-            assert!(WindowsApi::position_scrolling_pan_frame(&target, &view, true));
+            assert!(WindowsApi::position_scrolling_pan_frame(
+                &target, &view, true
+            ));
             assert_eq!([old[0].x(), old[1].x()], [exit, exit]);
             assert_eq!([new[0].x(), new[1].x()], [10, 510]);
         }

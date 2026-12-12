@@ -103,6 +103,7 @@ pub struct WindowManager {
     pub known_hwnds: HashMap<isize, (usize, usize)>,
     pub(crate) static_config_path: Option<PathBuf>,
     pub(crate) pan_stream_connection: u64,
+    pub(crate) pan_active: bool,
     pub(crate) gesture_axis: crate::workspace_pan::GestureAxis,
     pub(crate) workspace_pan: Option<crate::workspace_pan::WorkspacePan>,
     pub(crate) workspace_pan_token: u64,
@@ -186,6 +187,7 @@ impl WindowManager {
             known_hwnds: HashMap::new(),
             static_config_path: None,
             pan_stream_connection: 0,
+            pan_active: false,
             gesture_axis: Default::default(),
             workspace_pan: None,
             workspace_pan_token: 0,
@@ -273,9 +275,10 @@ impl WindowManager {
                             .flat_map(|container| container.windows())
                             .filter(|window| {
                                 !state.monitors.elements().iter().any(|saved_monitor| {
-                                    saved_monitor.workspaces().iter().any(|workspace| {
-                                        workspace.contains_window(window.hwnd)
-                                    })
+                                    saved_monitor
+                                        .workspaces()
+                                        .iter()
+                                        .any(|workspace| workspace.contains_window(window.hwnd))
                                 })
                             })
                             .copied()
@@ -3134,7 +3137,10 @@ impl WindowManager {
         if !workspace.tile || workspace.monocle_container.is_some() {
             return Ok(());
         }
-        let was_floating = workspace.floating_windows().iter().any(|window| window.hwnd == hwnd);
+        let was_floating = workspace
+            .floating_windows()
+            .iter()
+            .any(|window| window.hwnd == hwnd);
         if !was_floating {
             if workspace.container_idx_for_window(hwnd).is_none() {
                 return Ok(());
@@ -3149,7 +3155,10 @@ impl WindowManager {
         self.toggle_float(false)?;
         let workspace = self.focused_workspace()?;
         let now_tiled = workspace.container_idx_for_window(hwnd).is_some();
-        let now_floating = workspace.floating_windows().iter().any(|window| window.hwnd == hwnd);
+        let now_floating = workspace
+            .floating_windows()
+            .iter()
+            .any(|window| window.hwnd == hwnd);
         if ((was_floating && now_tiled) || (!was_floating && now_floating))
             && let Some(path) = &self.static_config_path
         {
@@ -3935,7 +3944,10 @@ impl WindowManager {
             self.abort_pan_for_workspace_switch();
             self.minimize_floats_before_switch(idx)?;
             transition::remember_departure(
-                self.focused_workspace()?.windows_on_show().into_iter().map(|window| window.hwnd),
+                self.focused_workspace()?
+                    .windows_on_show()
+                    .into_iter()
+                    .map(|window| window.hwnd),
             );
         }
         let mouse_follows_focus = self.mouse_follows_focus;

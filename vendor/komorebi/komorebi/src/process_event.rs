@@ -321,6 +321,7 @@ impl WindowManager {
             event,
             WindowManagerEvent::Destroy(_, _) | WindowManagerEvent::Unmanage(_)
         ) {
+            crate::animation::native_dispatcher::NativeDispatcher::supersede_move(event.hwnd());
             self.forget_minimized_window(event.hwnd());
         }
         if self.is_paused {

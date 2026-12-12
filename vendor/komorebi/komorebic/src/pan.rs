@@ -155,7 +155,12 @@ impl Forwarder {
                     self.page += dx;
                     self.pages()
                 } else {
-                    gesture(PanGesture::Move { dx, dy, t, pressure: None })
+                    gesture(PanGesture::Move {
+                        dx,
+                        dy,
+                        t,
+                        pressure: None,
+                    })
                 }
             }
             Message::End if self.active => {
