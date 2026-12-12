@@ -322,6 +322,7 @@ impl WindowManager {
             WindowManagerEvent::Destroy(_, _) | WindowManagerEvent::Unmanage(_)
         ) {
             crate::animation::native_dispatcher::NativeDispatcher::supersede_move(event.hwnd());
+            crate::windows_api::chromium::forget(event.hwnd());
             self.forget_minimized_window(event.hwnd());
         }
         if self.is_paused {
@@ -373,6 +374,9 @@ impl WindowManager {
             }
         }
         let known_owner = self.known_hwnds.get(&hwnd).copied();
+        if known_owner.is_some() && !self.pan_active && native_foreground {
+            crate::windows_api::chromium::observe(hwnd);
+        }
         let inactive_owner = known_owner.is_some_and(|(monitor, workspace)| {
             self.monitors()
                 .get(monitor)
@@ -1101,6 +1105,8 @@ impl WindowManager {
                 // the workspace is as it was when the user took hold, which is what the
                 // end of a drag is worked out from, with steps or without
                 let _snapping = self.live_resize_end();
+                let _verify =
+                    known_owner.map(|_| crate::windows_api::chromium::AfterResize(window.hwnd));
 
                 // We need this because if the event ends on a different monitor,
                 // that monitor will already have been focused and updated in the state

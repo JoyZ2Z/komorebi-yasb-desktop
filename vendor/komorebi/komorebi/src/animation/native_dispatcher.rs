@@ -158,6 +158,7 @@ impl NativeDispatcher {
     }
 
     pub(crate) fn cancel_movement(hwnd: isize) {
+        crate::windows_api::chromium::forget(hwnd);
         Self::supersede_move(hwnd);
         let key = new_animation_key(Self::PREFIX, hwnd.to_string());
         if ANIMATION_MANAGER.lock().in_progress(&key) {

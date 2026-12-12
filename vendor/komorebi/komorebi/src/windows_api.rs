@@ -252,6 +252,8 @@ impl<T> ProcessWindowsCrateResult<T> for WindowsCrateResult<T> {
 
 pub struct WindowsApi;
 
+pub(crate) mod chromium;
+
 fn scrolling_visible_width(rect: Rect, view: Rect) -> i32 {
     ((rect.left + rect.right).min(view.left + view.right) - rect.left.max(view.left)).max(0)
 }
@@ -997,6 +999,7 @@ impl WindowsApi {
             HWND_TOP,
             flags.bits(),
         );
+        chromium::observe(hwnd);
     }
 
     pub fn raise_and_focus_window(hwnd: isize) -> eyre::Result<()> {

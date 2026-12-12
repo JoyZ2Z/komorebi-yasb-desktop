@@ -484,6 +484,7 @@ impl Window {
             return Ok(());
         }
 
+        crate::windows_api::chromium::forget(self.hwnd);
         // the neighbours of a window being dragged follow it as it goes, which is
         // not to be seen catching up
         if live_resize::is_stepping() {
@@ -569,6 +570,7 @@ impl Window {
     }
 
     pub fn hide_with_border(self, hide_border: bool) {
+        crate::windows_api::chromium::forget(self.hwnd);
         // a workspace that is sliding out hides its windows itself, when their
         // ghosts are up
         if transition::is_exiting(self.hwnd) {

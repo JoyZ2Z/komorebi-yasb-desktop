@@ -583,6 +583,7 @@ impl WindowManager {
     /// is not known to be either yet: what the workspace is is kept in case it
     /// is an edge.
     pub fn live_resize_begin(&mut self, hwnd: isize, started_from: Rect) {
+        crate::windows_api::chromium::forget(hwnd);
         GENERATION.fetch_add(1, Ordering::SeqCst);
         cancel_pan_positions();
         *KEPT.lock() = None;
